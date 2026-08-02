@@ -21,8 +21,38 @@
 - Token expiry defaults to 365 days; validation rejects inactive or expired tokens.
 - Built company CRUD endpoints (POST, GET, PATCH, DELETE) under `/companies`.
 - Built token endpoints: generate/rotate (`POST /companies/:id/token`), list (`GET /companies/:id/tokens`), validate (`GET /tokens/:token/validate`).
+- Updated token generation to also save QR PNG files to `uploads/qr` and return a `qrImagePath` URL for easy download/sharing.
+- Updated QR naming to stable per-company files (`uploads/qr/<companyId>.png`), so the latest token QR overwrites the prior image.
 
 ## Next Decisions
 
 - Decide on file storage provider for uploaded images (local disk, S3, or GCS) before Stage 2.
 - Confirm what the intake mobile URL path should look like (`/intake/:token`).
+
+## Stage 2 — Mobile Intake Portal
+
+- Chose local disk (`uploads/`) for image storage — easy to swap to S3/GCS post-MVP.
+- Used `multer` for multipart form upload handling with file type and 10 MB size validation.
+- Accepted JPEG, PNG, WEBP, HEIC, HEIF to cover typical smartphone camera output.
+- Mobile intake page served server-side at `GET /intake/:token` — no separate frontend build needed for MVP.
+- Page uses the browser `capture="environment"` attribute to open the rear camera on mobile by default.
+- Invalid/expired tokens return a user-friendly error page (not a raw JSON error).
+- Image upload creates a Submission record linked to the company and token.
+- Uploads directory auto-created on server start; added to `.gitignore`.
+
+## Stage 3 — OCR + User Confirmation
+
+- Used Google Vision Document Text Detection REST API directly with `fetch` — no extra SDK dependency needed.
+- OCR is called immediately after image upload; submission status advances to `ocr_processed` on success.
+- If OCR fails, the upload still succeeds and the error is returned to the client — status stays `created`.
+- Added `POST /intake/:token/retry-ocr/:submissionId` so users can re-run OCR without re-uploading.
+- Added `POST /intake/:token/confirm/:submissionId` to save user-edited text and advance status to `user_confirmed`.
+- Intake page updated to a 3-step flow: upload → editable confirmation form → done screen.
+- OCR failure shows an inline error box with a Retry OCR button; user can also type text manually.
+- "Upload a Different Image" button lets users go back to Step 1 without refreshing.
++++++++++++++++++++++++\
+TypeScript
+1 generate company profile :Invoke-RestMethod -Method Post -Uri http://localhost:3000/companies -ContentType "application/json" -Body '{"name":"Acme","address":"1 Main St","contactName":"Jane Doe","contactEmail":"jane@acme.com"}';
+2: get token: Invoke-RestMethod -Method Post -Uri "http://localhost:3000/companies/<COMPANY_ID>/token" | ConvertTo-Json -Depth 4
+3 validate token:  Invoke-RestMethod -Uri "http://localhost:3000/tokens/<TOKEN>/validate"
+++++++++++++++++++++++

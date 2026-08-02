@@ -1,10 +1,12 @@
 import { Router } from 'express';
 import QRCode from 'qrcode';
+import { mkdirSync } from 'fs';
 import { generateToken, validateToken, getTokensByCompany } from '../models/qrToken.js';
 import { getCompanyById } from '../models/company.js';
 import { config } from '../config.js';
 
 const router = Router();
+mkdirSync('uploads/qr', { recursive: true });
 
 // POST /companies/:id/token  — generate (or rotate) a QR token for a company
 router.post('/:id/token', async (req, res) => {
@@ -14,12 +16,17 @@ router.post('/:id/token', async (req, res) => {
   const tokenRecord = generateToken(company.id);
   const intakeUrl = `${config.baseUrl}/intake/${tokenRecord.token}`;
   const qrDataUrl = await QRCode.toDataURL(intakeUrl);
+  const qrFileName = `${company.id}.png`;
+  const qrDiskPath = `uploads/qr/${qrFileName}`;
+  const qrPublicPath = `/uploads/qr/${qrFileName}`;
+  await QRCode.toFile(qrDiskPath, intakeUrl);
 
   res.status(201).json({
     token: tokenRecord.token,
     expiresAt: tokenRecord.expiresAt,
     intakeUrl,
     qrDataUrl,   // base64 PNG — render in an <img> tag
+    qrImagePath: qrPublicPath,
   });
 });
 
