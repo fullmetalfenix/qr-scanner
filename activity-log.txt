@@ -1,0 +1,28 @@
+# Activity Log
+
+## Stage 0 — Requirements and Setup
+
+- Confirmed the core company fields to collect: company name, address, contact person name, and contact email.
+- Fixed the submission button label to exactly: send to supervisor.
+- Chose to define image/data retention rules and supervisor access rules before building the workflow.
+- Selected Google Cloud Vision API for OCR.
+- Chose Node.js for the backend and environment variables for secrets handling.
+- Confirmed the project should use plain JavaScript only, not TypeScript.
+- Kept the stage focused on requirements confirmation and project setup decisions before implementation.
+
+## Stage 1 — Core Data and QR Backend
+
+- Chose in-memory Map-based store as the MVP data layer (easy to swap for a real DB later).
+- Defined data models: Company, QrToken, Submission, SubmissionStatus (as a frozen enum).
+- Used Node's built-in `crypto.randomBytes` for non-guessable QR tokens.
+- Chose the `qrcode` npm package to generate QR images (returns a base64 PNG data URL).
+- QR codes link to `BASE_URL/intake/:token` — URL base is configurable via env.
+- Token rotation: generating a new token for a company automatically deactivates previous tokens.
+- Token expiry defaults to 365 days; validation rejects inactive or expired tokens.
+- Built company CRUD endpoints (POST, GET, PATCH, DELETE) under `/companies`.
+- Built token endpoints: generate/rotate (`POST /companies/:id/token`), list (`GET /companies/:id/tokens`), validate (`GET /tokens/:token/validate`).
+
+## Next Decisions
+
+- Decide on file storage provider for uploaded images (local disk, S3, or GCS) before Stage 2.
+- Confirm what the intake mobile URL path should look like (`/intake/:token`).
