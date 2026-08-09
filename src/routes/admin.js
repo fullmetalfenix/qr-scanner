@@ -1,0 +1,240 @@
+import { Router } from 'express';
+
+const router = Router();
+
+// GET /admin/setup — serve company setup form
+router.get('/setup', (_req, res) => {
+  res.send(setupPage());
+});
+
+export default router;
+
+// ---------------------------------------------------------------------------
+// HTML helpers
+// ---------------------------------------------------------------------------
+
+function setupPage() {
+  return /* html */ `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Company Setup — QR Scanner</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .container {
+      background: #fff;
+      border-radius: 12px;
+      box-shadow: 0 20px 60px rgba(0,0,0,.3);
+      padding: 40px;
+      width: 100%;
+      max-width: 600px;
+    }
+    h1 { font-size: 1.8rem; margin-bottom: 8px; color: #111; }
+    p.subtitle { font-size: 0.95rem; color: #666; margin-bottom: 32px; }
+    .form-group {
+      margin-bottom: 20px;
+    }
+    label {
+      display: block;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: #333;
+      margin-bottom: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 12px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-size: 0.95rem;
+    }
+    input:focus { outline: none; border-color: #667eea; box-shadow: 0 0 0 3px rgba(102,126,234,.1); }
+    .btn {
+      width: 100%;
+      padding: 14px;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform .2s, box-shadow .2s;
+      margin-top: 24px;
+    }
+    .btn:hover { transform: translateY(-2px); box-shadow: 0 10px 20px rgba(102,126,234,.3); }
+    .btn:disabled { background: #ccc; cursor: not-allowed; transform: none; }
+    #status {
+      margin-top: 16px;
+      font-size: 0.9rem;
+      text-align: center;
+      min-height: 1.2em;
+    }
+    #status.error { color: #dc2626; }
+    #status.success { color: #16a34a; }
+    .spinner {
+      display: inline-block;
+      width: 16px;
+      height: 16px;
+      border: 3px solid #ccc;
+      border-top-color: #667eea;
+      border-radius: 50%;
+      animation: spin .7s linear infinite;
+      vertical-align: middle;
+      margin-right: 6px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #result {
+      display: none;
+      margin-top: 32px;
+      padding-top: 32px;
+      border-top: 1px solid #eee;
+      text-align: center;
+    }
+    #result.shown { display: block; }
+    #result h2 { font-size: 1.2rem; color: #16a34a; margin-bottom: 16px; }
+    #qrImage { max-width: 100%; height: auto; border-radius: 8px; }
+    #resultInfo {
+      background: #f0fdf4;
+      border: 1px solid #dcfce7;
+      border-radius: 8px;
+      padding: 16px;
+      margin-top: 12px;
+      font-size: 0.9rem;
+      color: #166534;
+      text-align: left;
+    }
+    .info-row { margin: 6px 0; word-break: break-all; }
+    .btn-secondary {
+      background: #f3f4f6;
+      color: #374151;
+      margin-top: 12px;
+    }
+    .btn-secondary:hover { background: #e5e7eb; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Company Setup</h1>
+    <p class="subtitle">Create a new company and generate a QR code for document intake.</p>
+
+    <form id="setupForm">
+      <div class="form-group">
+        <label for="companyName">Company Name *</label>
+        <input type="text" id="companyName" name="companyName" required />
+      </div>
+
+      <div class="form-group">
+        <label for="address">Address *</label>
+        <input type="text" id="address" name="address" required />
+      </div>
+
+      <div class="form-group">
+        <label for="contactName">Contact Person Name *</label>
+        <input type="text" id="contactName" name="contactName" required />
+      </div>
+
+      <div class="form-group">
+        <label for="contactEmail">Contact Email *</label>
+        <input type="email" id="contactEmail" name="contactEmail" required />
+      </div>
+
+      <button type="submit" class="btn" id="submitBtn">Create Company & Generate QR</button>
+    </form>
+
+    <div id="status"></div>
+
+    <div id="result">
+      <h2>✓ Company Created Successfully</h2>
+      <img id="qrImage" src="" alt="QR Code" />
+      <div id="resultInfo"></div>
+      <button class="btn btn-secondary" onclick="resetForm()">Create Another Company</button>
+    </div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+
+    $('setupForm').addEventListener('submit', async e => {
+      e.preventDefault();
+
+      const formData = {
+        name: $('companyName').value.trim(),
+        address: $('address').value.trim(),
+        contactName: $('contactName').value.trim(),
+        contactEmail: $('contactEmail').value.trim(),
+      };
+
+      if (!formData.name || !formData.address || !formData.contactName || !formData.contactEmail) {
+        setStatus('error', 'All fields are required.');
+        return;
+      }
+
+      setStatus('', '<span class="spinner"></span>Creating company…');
+      $('submitBtn').disabled = true;
+
+      try {
+        // Create company
+        const companyRes = await fetch('/companies', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(formData),
+        });
+        const company = await companyRes.json();
+        if (!companyRes.ok) throw new Error(company.error ?? 'Failed to create company');
+
+        // Generate token + QR
+        setStatus('', '<span class="spinner"></span>Generating QR code…');
+        const tokenRes = await fetch('/companies/' + company.id + '/token', { method: 'POST' });
+        const token = await tokenRes.json();
+        if (!tokenRes.ok) throw new Error(token.error ?? 'Failed to generate token');
+
+        // Show result
+        showResult(company, token);
+        setStatus('success', 'QR code generated! Print or save the image above.');
+      } catch (err) {
+        setStatus('error', err.message);
+        $('submitBtn').disabled = false;
+      }
+    });
+
+    function showResult(company, token) {
+      $('qrImage').src = token.qrDataUrl;
+      $('resultInfo').innerHTML = \`
+        <div class="info-row"><strong>Company:</strong> \${company.name}</div>
+        <div class="info-row"><strong>Contact:</strong> \${company.contactName} (\${company.contactEmail})</div>
+        <div class="info-row"><strong>Token:</strong> \${token.token.substring(0, 16)}…</div>
+        <div class="info-row"><strong>Expires:</strong> \${new Date(token.expiresAt).toLocaleDateString()}</div>
+        <div class="info-row"><strong>Intake URL:</strong> \${token.intakeUrl}</div>
+      \`;
+      $('result').classList.add('shown');
+      $('setupForm').style.display = 'none';
+    }
+
+    function resetForm() {
+      $('setupForm').reset();
+      $('setupForm').style.display = '';
+      $('result').classList.remove('shown');
+      setStatus('', '');
+      $('submitBtn').disabled = false;
+    }
+
+    function setStatus(cls, html) {
+      const el = $('status');
+      el.className = cls;
+      el.innerHTML = html;
+    }
+  </script>
+</body>
+</html>`;
+}

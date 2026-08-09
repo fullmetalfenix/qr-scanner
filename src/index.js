@@ -4,6 +4,7 @@ import { config } from './config.js';
 import companiesRouter from './routes/companies.js';
 import tokensRouter from './routes/tokens.js';
 import intakeRouter from './routes/intake.js';
+import adminRouter from './routes/admin.js';
 
 dotenv.config();
 
@@ -15,6 +16,9 @@ app.use('/uploads', express.static('uploads'));
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok' });
 });
+
+// Admin routes (internal setup)
+app.use('/admin', adminRouter);
 
 // Stage 1 routes
 app.use('/companies', companiesRouter);
