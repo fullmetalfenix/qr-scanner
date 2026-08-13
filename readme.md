@@ -1,5 +1,8 @@
 # QR Scanner MVP Plan
 
+## Step-by-Step Implementation Guides
+- OCR implementation guide: [docs/ocr-implementation-guide.md](docs/ocr-implementation-guide.md)
+
 ## Stage 0 — Requirements and Setup
 - Confirm required company fields: company name, address, contact person name, contact email.
 - Confirm submission button text must be exactly: **send to supervisor**.

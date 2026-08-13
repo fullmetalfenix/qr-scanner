@@ -43,10 +43,16 @@ router.post('/:token/upload', (req, res) => {
 
     // Run OCR — surface errors clearly so the client can offer retry
     let ocrText = '';
+    let extractedFields = emptyExtractedFields();
     let ocrError = null;
     try {
-      ocrText = await extractTextFromImage(req.file.path);
-      updateSubmissionStatus(submission.id, SubmissionStatus.OCR_PROCESSED, { ocrText });
+      const extraction = await extractTextFromImage(req.file.path);
+      ocrText = extraction.rawText;
+      extractedFields = extraction.extractedFields;
+      updateSubmissionStatus(submission.id, SubmissionStatus.OCR_PROCESSED, {
+        ocrText,
+        extractedFields,
+      });
     } catch (e) {
       ocrError = e.message;
       // Status stays CREATED — user can correct text manually or retry OCR
@@ -56,6 +62,7 @@ router.post('/:token/upload', (req, res) => {
       submissionId: submission.id,
       companyName: company?.name ?? 'Unknown',
       ocrText,
+      extractedFields,
       ocrError,  // null on success
     });
   });
@@ -70,16 +77,26 @@ router.post('/:token/confirm/:submissionId', jsonBody, (req, res) => {
   if (!submission) return res.status(404).json({ error: 'Submission not found' });
   if (submission.token !== req.params.token) return res.status(403).json({ error: 'Token mismatch' });
 
-  const { confirmedText } = req.body;
-  if (typeof confirmedText !== 'string' || !confirmedText.trim()) {
-    return res.status(400).json({ error: 'confirmedText is required' });
+  const confirmedText = typeof req.body?.confirmedText === 'string'
+    ? req.body.confirmedText.trim()
+    : '';
+  const confirmedFields = sanitizeConfirmedFields(req.body?.confirmedFields);
+
+  if (!confirmedText && !hasAnyConfirmedFieldValue(confirmedFields)) {
+    return res.status(400).json({ error: 'Provide confirmed text or at least one confirmed field' });
   }
 
-  const updated = updateSubmissionStatus(submission.id, SubmissionStatus.USER_CONFIRMED, {
-    ocrText: confirmedText.trim(),
+  const updated = updateSubmissionStatus(submission.id, SubmissionStatus.SENT_TO_SUPERVISOR, {
+    ocrText: confirmedText || submission.ocrText,
+    confirmedFields,
   });
 
-  res.json({ submissionId: updated.id, status: updated.status });
+  res.json({
+    submissionId: updated.id,
+    status: updated.status,
+    confirmedFields: updated.confirmedFields,
+    message: 'Sent for confirmation',
+  });
 });
 
 // POST /intake/:token/retry-ocr/:submissionId — re-run OCR on an already-stored image
@@ -93,11 +110,18 @@ router.post('/:token/retry-ocr/:submissionId', jsonBody, async (req, res) => {
   if (!submission.imagePath) return res.status(400).json({ error: 'No image on record' });
 
   try {
-    const ocrText = await extractTextFromImage(submission.imagePath);
-    updateSubmissionStatus(submission.id, SubmissionStatus.OCR_PROCESSED, { ocrText });
-    res.json({ submissionId: submission.id, ocrText, ocrError: null });
+    const extraction = await extractTextFromImage(submission.imagePath);
+    const ocrText = extraction.rawText;
+    const extractedFields = extraction.extractedFields;
+    updateSubmissionStatus(submission.id, SubmissionStatus.OCR_PROCESSED, { ocrText, extractedFields });
+    res.json({ submissionId: submission.id, ocrText, extractedFields, ocrError: null });
   } catch (e) {
-    res.status(502).json({ submissionId: submission.id, ocrText: '', ocrError: e.message });
+    res.status(502).json({
+      submissionId: submission.id,
+      ocrText: '',
+      extractedFields: emptyExtractedFields(),
+      ocrError: e.message,
+    });
   }
 });
 
@@ -113,6 +137,75 @@ function jsonBody(req, res, next) {
     try { req.body = body ? JSON.parse(body) : {}; } catch { req.body = {}; }
     next();
   });
+}
+
+function emptyExtractedFields() {
+  return {
+    expirationDate: null,
+    expirationRaw: null,
+    lotNumber: null,
+    serialNumber: null,
+    modelNumber: null,
+    manufacturer: null,
+  };
+}
+
+function sanitizeConfirmedFields(value) {
+  if (!value || typeof value !== 'object') {
+    return emptyExtractedFields();
+  }
+
+  const normalizedExpiration = normalizeDateToIso(value.expirationDate) ?? normalizeDateToIso(value.expirationRaw);
+
+  return {
+    expirationDate: normalizedExpiration,
+    expirationRaw: stringOrNull(value.expirationRaw),
+    lotNumber: stringOrNull(value.lotNumber),
+    serialNumber: stringOrNull(value.serialNumber),
+    modelNumber: stringOrNull(value.modelNumber),
+    manufacturer: stringOrNull(value.manufacturer),
+  };
+}
+
+function hasAnyConfirmedFieldValue(fields) {
+  return Object.values(fields).some(value => typeof value === 'string' && value.trim().length > 0);
+}
+
+function stringOrNull(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length ? trimmed : null;
+}
+
+function normalizeDateToIso(input) {
+  if (!input || typeof input !== 'string') return null;
+
+  const value = input.trim();
+  const ymd = value.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/);
+  if (ymd) return toIso(ymd[1], ymd[2], ymd[3]);
+
+  const mdy = value.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})$/);
+  if (mdy) {
+    const year = mdy[3].length === 2 ? `20${mdy[3]}` : mdy[3];
+    return toIso(year, mdy[1], mdy[2]);
+  }
+
+  const named = Date.parse(value);
+  if (!Number.isNaN(named)) {
+    const d = new Date(named);
+    return toIso(String(d.getUTCFullYear()), String(d.getUTCMonth() + 1), String(d.getUTCDate()));
+  }
+
+  return null;
+}
+
+function toIso(year, month, day) {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
 // ---------------------------------------------------------------------------

@@ -26,6 +26,8 @@ export function createSubmission({ companyId, token, imagePath }) {
     token,
     imagePath: imagePath ?? null,
     ocrText: null,
+    extractedFields: null,
+    confirmedFields: null,
     status: SubmissionStatus.CREATED,
     createdAt: now,
     updatedAt: now,
