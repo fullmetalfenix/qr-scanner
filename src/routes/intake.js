@@ -6,6 +6,8 @@ import { uploadMiddleware } from '../middleware/upload.js';
 import { extractTextFromImage } from '../services/ocr.js';
 import { mkdirSync } from 'fs';
 
+const NOT_VISIBLE = 'Not Visible';
+
 // Ensure uploads directory exists at startup
 mkdirSync('uploads', { recursive: true });
 
@@ -47,8 +49,8 @@ router.post('/:token/upload', (req, res) => {
     let ocrError = null;
     try {
       const extraction = await extractTextFromImage(req.file.path);
-      ocrText = extraction.rawText;
-      extractedFields = extraction.extractedFields;
+      ocrText = extraction.rawText ?? '';
+      extractedFields = normalizeExtractedFields(extraction.extractedFields, ocrText);
       updateSubmissionStatus(submission.id, SubmissionStatus.OCR_PROCESSED, {
         ocrText,
         extractedFields,
@@ -69,7 +71,7 @@ router.post('/:token/upload', (req, res) => {
 });
 
 // POST /intake/:token/confirm/:submissionId — save confirmed text, advance status
-router.post('/:token/confirm/:submissionId', jsonBody, (req, res) => {
+router.post('/:token/confirm/:submissionId', (req, res) => {
   const { valid, reason } = validateToken(req.params.token);
   if (!valid) return res.status(401).json({ error: 'Invalid or expired token', reason });
 
@@ -80,14 +82,16 @@ router.post('/:token/confirm/:submissionId', jsonBody, (req, res) => {
   const confirmedText = typeof req.body?.confirmedText === 'string'
     ? req.body.confirmedText.trim()
     : '';
-  const confirmedFields = sanitizeConfirmedFields(req.body?.confirmedFields);
+  const confirmedFields = sanitizeConfirmedFields(req.body?.confirmedFields, confirmedText || submission.ocrText);
 
-  if (!confirmedText && !hasAnyConfirmedFieldValue(confirmedFields)) {
-    return res.status(400).json({ error: 'Provide confirmed text or at least one confirmed field' });
+  if (!confirmedText && !req.body?.confirmedFields) {
+    return res.status(400).json({ error: 'Provide confirmed fields to confirm the OCR result' });
   }
 
   const updated = updateSubmissionStatus(submission.id, SubmissionStatus.SENT_TO_SUPERVISOR, {
-    ocrText: confirmedText || submission.ocrText,
+    ocrText: confirmedFields.additionalInformation === NOT_VISIBLE
+      ? (confirmedText || submission.ocrText)
+      : confirmedFields.additionalInformation,
     confirmedFields,
   });
 
@@ -95,12 +99,13 @@ router.post('/:token/confirm/:submissionId', jsonBody, (req, res) => {
     submissionId: updated.id,
     status: updated.status,
     confirmedFields: updated.confirmedFields,
+    sent: true,
     message: 'Sent for confirmation',
   });
 });
 
 // POST /intake/:token/retry-ocr/:submissionId — re-run OCR on an already-stored image
-router.post('/:token/retry-ocr/:submissionId', jsonBody, async (req, res) => {
+router.post('/:token/retry-ocr/:submissionId', async (req, res) => {
   const { valid, reason } = validateToken(req.params.token);
   if (!valid) return res.status(401).json({ error: 'Invalid or expired token', reason });
 
@@ -111,8 +116,8 @@ router.post('/:token/retry-ocr/:submissionId', jsonBody, async (req, res) => {
 
   try {
     const extraction = await extractTextFromImage(submission.imagePath);
-    const ocrText = extraction.rawText;
-    const extractedFields = extraction.extractedFields;
+    const ocrText = extraction.rawText ?? '';
+    const extractedFields = normalizeExtractedFields(extraction.extractedFields, ocrText);
     updateSubmissionStatus(submission.id, SubmissionStatus.OCR_PROCESSED, { ocrText, extractedFields });
     res.json({ submissionId: submission.id, ocrText, extractedFields, ocrError: null });
   } catch (e) {
@@ -127,54 +132,65 @@ router.post('/:token/retry-ocr/:submissionId', jsonBody, async (req, res) => {
 
 export default router;
 
-// ---------------------------------------------------------------------------
-// Minimal JSON body parser for confirm/retry routes
-// ---------------------------------------------------------------------------
-function jsonBody(req, res, next) {
-  let body = '';
-  req.on('data', chunk => (body += chunk));
-  req.on('end', () => {
-    try { req.body = body ? JSON.parse(body) : {}; } catch { req.body = {}; }
-    next();
-  });
-}
-
 function emptyExtractedFields() {
   return {
-    expirationDate: null,
-    expirationRaw: null,
-    lotNumber: null,
-    serialNumber: null,
-    modelNumber: null,
-    manufacturer: null,
+    expirationDate: NOT_VISIBLE,
+    expirationDateRaw: NOT_VISIBLE,
+    lotNumber: NOT_VISIBLE,
+    serialNumber: NOT_VISIBLE,
+    modelNumber: NOT_VISIBLE,
+    manufacturer: NOT_VISIBLE,
+    additionalInformation: NOT_VISIBLE,
+    rawOcrText: NOT_VISIBLE,
   };
 }
 
-function sanitizeConfirmedFields(value) {
-  if (!value || typeof value !== 'object') {
-    return emptyExtractedFields();
+function normalizeExtractedFields(fields, rawText = '') {
+  const fallback = emptyExtractedFields();
+  if (!fields || typeof fields !== 'object') {
+    return {
+      ...fallback,
+      rawOcrText: rawText?.trim() || NOT_VISIBLE,
+    };
   }
 
-  const normalizedExpiration = normalizeDateToIso(value.expirationDate) ?? normalizeDateToIso(value.expirationRaw);
-
   return {
-    expirationDate: normalizedExpiration,
-    expirationRaw: stringOrNull(value.expirationRaw),
-    lotNumber: stringOrNull(value.lotNumber),
-    serialNumber: stringOrNull(value.serialNumber),
-    modelNumber: stringOrNull(value.modelNumber),
-    manufacturer: stringOrNull(value.manufacturer),
+    expirationDate: normalizeVisibleString(fields.expirationDate),
+    expirationDateRaw: normalizeVisibleString(fields.expirationDateRaw ?? fields.expirationRaw),
+    lotNumber: normalizeVisibleString(fields.lotNumber),
+    serialNumber: normalizeVisibleString(fields.serialNumber),
+    modelNumber: normalizeVisibleString(fields.modelNumber),
+    manufacturer: normalizeVisibleString(fields.manufacturer),
+    additionalInformation: normalizeVisibleString(fields.additionalInformation ?? fields.rawOcrText ?? rawText),
+    rawOcrText: normalizeVisibleString(fields.rawOcrText ?? fields.additionalInformation ?? rawText),
   };
 }
 
-function hasAnyConfirmedFieldValue(fields) {
-  return Object.values(fields).some(value => typeof value === 'string' && value.trim().length > 0);
+function sanitizeConfirmedFields(value, fallbackRawOcrText = '') {
+  const normalized = normalizeExtractedFields(value, fallbackRawOcrText);
+  const normalizedExpiration = normalized.expirationDate === NOT_VISIBLE
+    ? null
+    : normalizeDateToIso(normalized.expirationDate);
+  const normalizedExpirationRaw = normalized.expirationDateRaw === NOT_VISIBLE
+    ? null
+    : normalized.expirationDateRaw;
+
+  return {
+    expirationDate: normalizedExpiration ?? (normalized.expirationDate === NOT_VISIBLE ? NOT_VISIBLE : normalized.expirationDate),
+    expirationDateRaw: normalizedExpirationRaw ?? (normalized.expirationDateRaw === NOT_VISIBLE ? NOT_VISIBLE : normalized.expirationDateRaw),
+    lotNumber: normalized.lotNumber,
+    serialNumber: normalized.serialNumber,
+    modelNumber: normalized.modelNumber,
+    manufacturer: normalized.manufacturer,
+    additionalInformation: normalized.additionalInformation,
+    rawOcrText: normalized.rawOcrText === NOT_VISIBLE ? normalized.additionalInformation : normalized.rawOcrText,
+  };
 }
 
-function stringOrNull(value) {
-  if (typeof value !== 'string') return null;
+function normalizeVisibleString(value) {
+  if (typeof value !== 'string') return NOT_VISIBLE;
   const trimmed = value.trim();
-  return trimmed.length ? trimmed : null;
+  return trimmed.length ? trimmed : NOT_VISIBLE;
 }
 
 function normalizeDateToIso(input) {
@@ -253,6 +269,23 @@ function intakePage(token) {
       font-size: 0.78rem; font-weight: 600; color: #888;
       text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px;
     }
+    .fields-grid {
+      display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 18px;
+    }
+    .field {
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .field span {
+      font-size: 0.85rem; color: #4b5563; font-weight: 600;
+    }
+    .field input {
+      width: 100%; padding: 12px;
+      border: 1px solid #ddd; border-radius: 8px;
+      font-size: 0.95rem;
+    }
+    .field input:focus {
+      outline: none; border-color: #2563eb;
+    }
     textarea {
       width: 100%; min-height: 180px; padding: 12px;
       border: 1px solid #ddd; border-radius: 8px;
@@ -313,8 +346,35 @@ function intakePage(token) {
     <!-- Step 2: Review & confirm extracted text -->
     <div id="confirmStep">
       <div id="ocrErrorBox" class="ocr-error-box" style="display:none"></div>
-      <p class="section-label">Extracted Text — review and edit if needed</p>
-      <textarea id="ocrTextArea" placeholder="No text was extracted. You can type or paste the content here."></textarea>
+      <p class="section-label">Extracted Fields — review and edit if needed</p>
+      <div class="fields-grid">
+        <label class="field">
+          <span>Expiration Date</span>
+          <input id="expirationDateInput" type="text" placeholder="YYYY-MM-DD or Not Visible" />
+        </label>
+        <label class="field">
+          <span>Expiration Date (Raw)</span>
+          <input id="expirationDateRawInput" type="text" placeholder="Original date text" />
+        </label>
+        <label class="field">
+          <span>Lot Number</span>
+          <input id="lotNumberInput" type="text" placeholder="Lot number" />
+        </label>
+        <label class="field">
+          <span>Serial Number</span>
+          <input id="serialNumberInput" type="text" placeholder="Serial number" />
+        </label>
+        <label class="field">
+          <span>Model Number</span>
+          <input id="modelNumberInput" type="text" placeholder="Model number" />
+        </label>
+        <label class="field">
+          <span>Manufacturer</span>
+          <input id="manufacturerInput" type="text" placeholder="Manufacturer" />
+        </label>
+      </div>
+      <p class="section-label" style="margin-top:12px">All Extracted Information</p>
+      <textarea id="additionalInformationArea" placeholder="Any additional OCR text or notes."></textarea>
       <button class="btn" id="confirmBtn">Send to Supervisor</button>
       <button class="btn secondary" id="retryOcrBtn" style="display:none;margin-top:10px">Retry OCR</button>
       <button class="btn secondary" id="reUploadBtn" style="margin-top:10px">Upload a Different Image</button>
@@ -363,7 +423,7 @@ function intakePage(token) {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? 'Upload failed');
         submissionId = data.submissionId;
-        showConfirmStep(data.ocrText, data.ocrError);
+        showConfirmStep(data);
       } catch (err) {
         setStatus('error', 'Upload failed: ' + err.message);
         $('uploadBtn').disabled = false;
@@ -372,7 +432,7 @@ function intakePage(token) {
 
     // Step 2: confirm text
     $('confirmBtn').addEventListener('click', async () => {
-      const text = $('ocrTextArea').value.trim();
+      const confirmedFields = collectConfirmedFields();
       setStatus('', '<span class="spinner"></span>Submitting\u2026');
       $('confirmBtn').disabled = true;
 
@@ -380,7 +440,10 @@ function intakePage(token) {
         const res  = await fetch('/intake/' + TOKEN + '/confirm/' + submissionId, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ confirmedText: text }),
+          body: JSON.stringify({
+            confirmedText: confirmedFields.rawOcrText,
+            confirmedFields,
+          }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? 'Confirmation failed');
@@ -399,14 +462,7 @@ function intakePage(token) {
       try {
         const res  = await fetch('/intake/' + TOKEN + '/retry-ocr/' + submissionId, { method: 'POST' });
         const data = await res.json();
-        if (data.ocrError) {
-          showOcrError(data.ocrError);
-        } else {
-          $('ocrErrorBox').style.display = 'none';
-          $('retryOcrBtn').style.display = 'none';
-          $('ocrTextArea').value = data.ocrText;
-          setStatus('', '');
-        }
+        showConfirmStep(data);
       } catch (err) {
         setStatus('error', 'Retry failed: ' + err.message);
       } finally {
@@ -423,14 +479,29 @@ function intakePage(token) {
       $('labelText').textContent = 'Tap to take a photo or choose a file';
       $('dropLabel').classList.remove('has-file');
       $('uploadBtn').disabled = true;
+      resetConfirmFields();
       $('confirmStep').style.display = 'none';
       $('uploadStep').style.display = '';
       setStatus('', '');
     });
 
-    function showConfirmStep(ocrText, ocrError) {
+    function showConfirmStep(payload) {
+      const data = payload || {};
+      const ocrText = typeof data.ocrText === 'string' ? data.ocrText : '';
+      const fields = normalizeClientFields(data.extractedFields, ocrText);
+      const ocrError = data.ocrError;
+
       $('uploadStep').style.display = 'none';
-      $('ocrTextArea').value = ocrText ?? '';
+      $('confirmStep').style.display = 'block';
+
+      setFieldValue('expirationDateInput', fields.expirationDate);
+      setFieldValue('expirationDateRawInput', fields.expirationDateRaw);
+      setFieldValue('lotNumberInput', fields.lotNumber);
+      setFieldValue('serialNumberInput', fields.serialNumber);
+      setFieldValue('modelNumberInput', fields.modelNumber);
+      setFieldValue('manufacturerInput', fields.manufacturer);
+      setFieldValue('additionalInformationArea', fields.additionalInformation);
+
       if (ocrError) {
         showOcrError(ocrError);
         $('retryOcrBtn').style.display = '';
@@ -438,8 +509,63 @@ function intakePage(token) {
         $('ocrErrorBox').style.display = 'none';
         $('retryOcrBtn').style.display = 'none';
       }
-      $('confirmStep').style.display = '';
       setStatus('', '');
+    }
+
+    function normalizeClientFields(fields, ocrText) {
+      const source = fields && typeof fields === 'object' ? fields : {};
+      const fallbackText = (typeof ocrText === 'string' && ocrText.trim().length)
+        ? ocrText.trim()
+        : 'Not Visible';
+
+      return {
+        expirationDate: visibleValue(source.expirationDate),
+        expirationDateRaw: visibleValue(source.expirationDateRaw ?? source.expirationRaw),
+        lotNumber: visibleValue(source.lotNumber),
+        serialNumber: visibleValue(source.serialNumber),
+        modelNumber: visibleValue(source.modelNumber),
+        manufacturer: visibleValue(source.manufacturer),
+        additionalInformation: visibleValue(source.additionalInformation ?? source.rawOcrText ?? fallbackText),
+        rawOcrText: visibleValue(source.rawOcrText ?? source.additionalInformation ?? fallbackText),
+      };
+    }
+
+    function visibleValue(value) {
+      if (typeof value !== 'string') return 'Not Visible';
+      const trimmed = value.trim();
+      return trimmed.length ? trimmed : 'Not Visible';
+    }
+
+    function setFieldValue(id, value) {
+      const element = $(id);
+      if (!element) return;
+      element.value = visibleValue(value);
+    }
+
+    function collectConfirmedFields() {
+      return {
+        expirationDate: $('expirationDateInput').value.trim() || 'Not Visible',
+        expirationDateRaw: $('expirationDateRawInput').value.trim() || 'Not Visible',
+        lotNumber: $('lotNumberInput').value.trim() || 'Not Visible',
+        serialNumber: $('serialNumberInput').value.trim() || 'Not Visible',
+        modelNumber: $('modelNumberInput').value.trim() || 'Not Visible',
+        manufacturer: $('manufacturerInput').value.trim() || 'Not Visible',
+        additionalInformation: $('additionalInformationArea').value.trim() || 'Not Visible',
+        rawOcrText: $('additionalInformationArea').value.trim() || 'Not Visible',
+      };
+    }
+
+    function resetConfirmFields() {
+      $('expirationDateInput').value = 'Not Visible';
+      $('expirationDateRawInput').value = 'Not Visible';
+      $('lotNumberInput').value = 'Not Visible';
+      $('serialNumberInput').value = 'Not Visible';
+      $('modelNumberInput').value = 'Not Visible';
+      $('manufacturerInput').value = 'Not Visible';
+      $('additionalInformationArea').value = 'Not Visible';
+      $('ocrErrorBox').style.display = 'none';
+      $('retryOcrBtn').style.display = 'none';
+      $('confirmBtn').disabled = false;
     }
 
     function showOcrError(msg) {
@@ -449,7 +575,7 @@ function intakePage(token) {
 
     function showDoneStep() {
       $('confirmStep').style.display = 'none';
-      $('doneStep').style.display = '';
+      $('doneStep').style.display = 'block';
       setStatus('success', '');
     }
 
