@@ -121,12 +121,16 @@ function setupPage() {
       margin-top: 12px;
     }
     .btn-secondary:hover { background: #e5e7eb; }
+    .link-row { margin-top: 12px; font-size: 0.9rem; }
+    .link-row a { color: #2563eb; text-decoration: none; }
+    .link-row a:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
   <div class="container">
     <h1>Company Setup</h1>
-    <p class="subtitle">Create a new company and generate a QR code for document intake.</p>
+    <p class="subtitle">Create a new company, generate a QR code, and optionally sync the record to Microsoft Excel and OneDrive.</p>
+    <p class="link-row"><a href="/microsoft" target="_blank" rel="noreferrer">Connect Microsoft account</a></p>
 
     <form id="setupForm">
       <div class="form-group">
@@ -210,13 +214,22 @@ function setupPage() {
 
     function showResult(company, token) {
       $('qrImage').src = token.qrDataUrl;
-      $('resultInfo').innerHTML = \`
-        <div class="info-row"><strong>Company:</strong> \${company.name}</div>
-        <div class="info-row"><strong>Contact:</strong> \${company.contactName} (\${company.contactEmail})</div>
-        <div class="info-row"><strong>Token:</strong> \${token.token.substring(0, 16)}…</div>
-        <div class="info-row"><strong>Expires:</strong> \${new Date(token.expiresAt).toLocaleDateString()}</div>
-        <div class="info-row"><strong>Intake URL:</strong> \${token.intakeUrl}</div>
-      \`;
+      const graph = token.microsoftGraph || {};
+      const oneDriveQr = graph.documentLink
+        ? '<a href="' + graph.documentLink + '" target="_blank" rel="noreferrer">Open QR in OneDrive</a>'
+        : 'Not connected';
+      const excelSync = graph.rowAdded ? 'Completed' : (graph.skipped ? 'Skipped' : 'Pending');
+      const syncNote = graph.warning ? '<div class="info-row"><strong>Sync note:</strong> ' + graph.warning + '</div>' : '';
+      const resultHtml =
+        '<div class="info-row"><strong>Company:</strong> ' + company.name + '</div>' +
+        '<div class="info-row"><strong>Contact:</strong> ' + company.contactName + ' (' + company.contactEmail + ')</div>' +
+        '<div class="info-row"><strong>Token:</strong> ' + token.token.substring(0, 16) + '…</div>' +
+        '<div class="info-row"><strong>Expires:</strong> ' + new Date(token.expiresAt).toLocaleDateString() + '</div>' +
+        '<div class="info-row"><strong>Intake URL:</strong> ' + token.intakeUrl + '</div>' +
+        '<div class="info-row"><strong>OneDrive QR:</strong> ' + oneDriveQr + '</div>' +
+        '<div class="info-row"><strong>Excel sync:</strong> ' + excelSync + '</div>' +
+        syncNote;
+      $('resultInfo').innerHTML = resultHtml;
       $('result').classList.add('shown');
       $('setupForm').style.display = 'none';
     }

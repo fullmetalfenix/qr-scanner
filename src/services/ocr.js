@@ -1,4 +1,5 @@
 import { readFileSync } from 'fs';
+import path from 'path';
 import { config } from '../config.js';
 
 const NOT_VISIBLE = 'Not Visible';
@@ -8,6 +9,14 @@ const NOT_VISIBLE = 'Not Visible';
  * Returns extracted text and parsed expiration-label fields.
  */
 export async function extractTextFromImage(imagePath) {
+  if (config.extractionProvider === 'gemini') {
+    return extractTextFromImageWithGemini(imagePath);
+  }
+
+  return extractTextFromImageWithVision(imagePath);
+}
+
+async function extractTextFromImageWithVision(imagePath) {
   if (!config.googleVisionApiKey) {
     throw new Error('GOOGLE_VISION_API_KEY is not configured');
   }
@@ -47,6 +56,162 @@ export async function extractTextFromImage(imagePath) {
     rawText,
     extractedFields: extractExpirationLabelFields(rawText),
   };
+}
+
+async function extractTextFromImageWithGemini(imagePath) {
+  if (!config.geminiApiKey) {
+    throw new Error('GOOGLE_GENAI_API_KEY (or GEMINI_API_KEY) is not configured');
+  }
+
+  const imageBytes = readFileSync(imagePath).toString('base64');
+  const mimeType = mimeTypeForImage(imagePath);
+  const modelCandidates = candidateGeminiModels(config.geminiModel);
+  let json = null;
+  let lastError = null;
+
+  for (const modelName of modelCandidates) {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${config.geminiApiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: [
+                    'Extract information from this medical label image.',
+                    'Return ONLY JSON (no markdown, no extra text) with EXACT keys:',
+                    'expirationDate, expirationDateRaw, lotNumber, serialNumber, modelNumber, manufacturer, additionalInformation',
+                    "Rules:",
+                    "- Use 'Not Visible' when missing",
+                    "- expirationDate must be YYYY-MM-DD when possible",
+                    "- Put all other readable text into additionalInformation",
+                  ].join('\n'),
+                },
+                {
+                  inlineData: {
+                    mimeType,
+                    data: imageBytes,
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: 'application/json',
+          },
+        }),
+      }
+    );
+
+    if (response.ok) {
+      json = await response.json();
+      break;
+    }
+
+    const errText = await response.text();
+    lastError = `Gemini model '${modelName}' failed (${response.status}): ${errText}`;
+
+    if (response.status !== 404) {
+      throw new Error(`Gemini API error ${response.status}: ${errText}`);
+    }
+  }
+
+  if (!json) {
+    throw new Error(lastError ?? 'Gemini API error: no model returned a successful response');
+  }
+
+  const modelText = extractGeminiText(json);
+  const parsed = tryParseGeminiExtractionJson(modelText);
+
+  const extractedFields = parsed
+    ? normalizeGeminiFields(parsed)
+    : extractExpirationLabelFields(modelText);
+
+  return {
+    rawText: extractedFields.additionalInformation === NOT_VISIBLE ? modelText : extractedFields.additionalInformation,
+    extractedFields,
+  };
+}
+
+function candidateGeminiModels(primaryModel) {
+  return [primaryModel].filter(value => typeof value === 'string' && value.trim().length > 0);
+}
+
+function extractGeminiText(responseJson) {
+  const text = responseJson?.candidates?.[0]?.content?.parts
+    ?.map(part => part?.text ?? '')
+    .join('\n')
+    .trim();
+  return text || '';
+}
+
+function tryParseGeminiExtractionJson(text) {
+  if (!text) return null;
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    // continue
+  }
+
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenced?.[1]) {
+    try {
+      return JSON.parse(fenced[1]);
+    } catch {
+      // continue
+    }
+  }
+
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const candidate = text.slice(firstBrace, lastBrace + 1);
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+function normalizeGeminiFields(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const expirationDateRaw = normalizeVisible(source.expirationDateRaw);
+  const normalizedDate = normalizeDateToIso(source.expirationDate);
+  const additionalInformation = normalizeVisible(source.additionalInformation);
+
+  return {
+    expirationDate: normalizedDate ?? (normalizeVisible(source.expirationDate) === NOT_VISIBLE ? NOT_VISIBLE : normalizeVisible(source.expirationDate)),
+    expirationDateRaw,
+    lotNumber: normalizeVisible(source.lotNumber),
+    serialNumber: normalizeVisible(source.serialNumber),
+    modelNumber: normalizeVisible(source.modelNumber),
+    manufacturer: normalizeVisible(source.manufacturer),
+    additionalInformation,
+    rawOcrText: additionalInformation,
+  };
+}
+
+function normalizeVisible(value) {
+  if (typeof value !== 'string') return NOT_VISIBLE;
+  const trimmed = value.trim();
+  return trimmed.length ? trimmed : NOT_VISIBLE;
+}
+
+function mimeTypeForImage(imagePath) {
+  const ext = path.extname(imagePath).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.heic') return 'image/heic';
+  if (ext === '.heif') return 'image/heif';
+  return 'image/jpeg';
 }
 
 function extractExpirationLabelFields(rawText) {

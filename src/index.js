@@ -5,6 +5,7 @@ import companiesRouter from './routes/companies.js';
 import tokensRouter from './routes/tokens.js';
 import intakeRouter from './routes/intake.js';
 import adminRouter from './routes/admin.js';
+import microsoftRouter from './routes/microsoft.js';
 
 dotenv.config();
 
@@ -19,6 +20,7 @@ app.get('/health', (_req, res) => {
 
 // Admin routes (internal setup)
 app.use('/admin', adminRouter);
+app.use('/microsoft', microsoftRouter);
 
 // Stage 1 routes
 app.use('/companies', companiesRouter);
