@@ -16,7 +16,6 @@ export function isMicrosoftGraphConfigured() {
 export function getMicrosoftGraphStatus() {
   const cache = readTokenCache();
   const connected = Boolean(cache?.refresh_token);
-  const account = readMicrosoftAccountFromCache(cache);
   return {
     configured: isMicrosoftGraphConfigured(),
     tenantId: config.microsoftGraphTenantId,
@@ -24,7 +23,6 @@ export function getMicrosoftGraphStatus() {
     tableName: config.microsoftGraphTableName,
     qrFolderPath: config.microsoftGraphQrFolderPath,
     connected,
-    account,
     tokenCachePath: TOKEN_CACHE_PATH,
     pendingAuth: pendingDeviceCode
       ? {
@@ -238,10 +236,8 @@ async function uploadQrToOneDrive(accessToken, qrDiskPath, qrFileName) {
 
 async function getWorkbookItem(accessToken, workbookPath) {
   if (looksLikeUrl(workbookPath)) {
-    console.log(`[getWorkbookItem] Attempting workbook lookup by URL: ${workbookPath}`);
     const sharedItem = await getWorkbookItemByUrl(accessToken, workbookPath);
     if (sharedItem) {
-      console.log(`[getWorkbookItem] Found workbook by URL: ${sharedItem.name} (${sharedItem.id})`);
       return sharedItem;
     }
   }
@@ -250,60 +246,45 @@ async function getWorkbookItem(accessToken, workbookPath) {
   const fileName = getWorkbookReferenceFileName(workbookPath) ?? normalizedWorkbookPath.split('/').filter(Boolean).pop();
   const directUrl = `${GRAPH_BASE}/me/drive/root:/${encodeOneDrivePath(normalizedWorkbookPath)}:`;
 
-  console.log(`[getWorkbookItem] Looking for workbook at configured path: ${normalizedWorkbookPath}`);
-
   if (!looksLikeOfficeDocUrl(workbookPath)) {
     const directResponse = await graphGet(accessToken, directUrl);
     if (directResponse.ok) {
-      const directItem = await directResponse.json();
-      console.log(`[getWorkbookItem] Found workbook by direct path: ${directItem.name} (${directItem.id})`);
-      return directItem;
+      return directResponse.json();
     }
-
-    const directError = await directResponse.json().catch(() => null);
-    console.log(
-      `[getWorkbookItem] Direct path lookup failed (${directResponse.status}):`,
-      directError?.error?.message ?? directError ?? 'unknown error'
-    );
   }
 
   if (!fileName) {
     throw new Error(`Workbook path is invalid: ${workbookPath}`);
   }
 
-  const exactMatches = await searchDriveItems(accessToken, fileName, '[getWorkbookItem] exact search');
+  const exactMatches = await searchDriveItems(accessToken, fileName);
   const preferredExactMatch = selectWorkbookMatch(exactMatches, fileName, normalizedWorkbookPath);
   if (preferredExactMatch) {
-    console.log(`[getWorkbookItem] Using workbook found by exact search at ${getDriveItemPath(preferredExactMatch)}`);
     return preferredExactMatch;
   }
 
   const fileStem = fileName.replace(/\.[^.]+$/, '');
   const stemMatches = fileStem && fileStem !== fileName
-    ? await searchDriveItems(accessToken, fileStem, '[getWorkbookItem] stem search')
+    ? await searchDriveItems(accessToken, fileStem)
     : [];
   const preferredStemMatch = selectWorkbookMatch(stemMatches, fileName, normalizedWorkbookPath);
   if (preferredStemMatch) {
-    console.log(`[getWorkbookItem] Using workbook found by stem search at ${getDriveItemPath(preferredStemMatch)}`);
     return preferredStemMatch;
   }
 
-  const recentMatches = await getRecentDriveItems(accessToken, '[getWorkbookItem] recent files');
+  const recentMatches = await getRecentDriveItems(accessToken);
   const preferredRecentMatch = selectWorkbookMatch(recentMatches, fileName, normalizedWorkbookPath);
   if (preferredRecentMatch) {
-    console.log(`[getWorkbookItem] Using workbook found in recent files at ${getDriveItemPath(preferredRecentMatch)}`);
     return preferredRecentMatch;
   }
 
-  const crawledDocumentsMatch = await crawlForWorkbook(accessToken, fileName, '[getWorkbookItem] documents crawl', 'documents');
+  const crawledDocumentsMatch = await crawlForWorkbook(accessToken, fileName, 'documents');
   if (crawledDocumentsMatch) {
-    console.log(`[getWorkbookItem] Using workbook found by documents crawl at ${getDriveItemPath(crawledDocumentsMatch)}`);
     return crawledDocumentsMatch;
   }
 
-  const crawledRootMatch = await crawlForWorkbook(accessToken, fileName, '[getWorkbookItem] root crawl', 'root');
+  const crawledRootMatch = await crawlForWorkbook(accessToken, fileName, 'root');
   if (crawledRootMatch) {
-    console.log(`[getWorkbookItem] Using workbook found by root crawl at ${getDriveItemPath(crawledRootMatch)}`);
     return crawledRootMatch;
   }
 
@@ -318,11 +299,6 @@ async function getWorkbookItemByUrl(accessToken, workbookUrl) {
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => null);
-    console.log(
-      `[getWorkbookItem] URL lookup failed (${response.status}):`,
-      error?.error?.message ?? error ?? 'unknown error'
-    );
     return null;
   }
 
@@ -503,58 +479,32 @@ function getDriveItemPath(item) {
   return `${normalizedParent || ''}/${item?.name ?? ''}`.replace(/\/+/g, '/');
 }
 
-async function searchDriveItems(accessToken, searchTerm, logPrefix) {
+async function searchDriveItems(accessToken, searchTerm) {
   const searchUrl = `${GRAPH_BASE}/me/drive/root/search(q='${escapeGraphSearchTerm(searchTerm)}')?$select=id,name,webUrl,parentReference,file`;
-  console.log(`${logPrefix} url: ${searchUrl}`);
 
   const searchResponse = await graphGet(accessToken, searchUrl);
   if (!searchResponse.ok) {
-    const searchError = await searchResponse.json().catch(() => null);
-    console.log(`${logPrefix} failed (${searchResponse.status}):`, searchError?.error?.message ?? searchError ?? 'unknown error');
     return [];
   }
 
   const searchJson = await searchResponse.json();
-  const items = (searchJson.value ?? []).filter(item => item?.file);
-  console.log(`${logPrefix} returned ${items.length} file results`);
-  if (items.length > 0) {
-    console.log(`${logPrefix} candidates:`, items.map(item => ({
-      name: item.name,
-      path: getDriveItemPath(item),
-      id: item.id,
-    })));
-  }
-
-  return items;
+  return (searchJson.value ?? []).filter(item => item?.file);
 }
 
-async function getRecentDriveItems(accessToken, logPrefix) {
+async function getRecentDriveItems(accessToken) {
   const recentUrl = `${GRAPH_BASE}/me/drive/recent?$select=id,name,webUrl,parentReference,file`;
-  console.log(`${logPrefix} url: ${recentUrl}`);
 
   const recentResponse = await graphGet(accessToken, recentUrl);
   if (!recentResponse.ok) {
-    const recentError = await recentResponse.json().catch(() => null);
-    console.log(`${logPrefix} failed (${recentResponse.status}):`, recentError?.error?.message ?? recentError ?? 'unknown error');
     return [];
   }
 
   const recentJson = await recentResponse.json();
-  const items = (recentJson.value ?? []).filter(item => item?.file);
-  console.log(`${logPrefix} returned ${items.length} file results`);
-  if (items.length > 0) {
-    console.log(`${logPrefix} candidates:`, items.map(item => ({
-      name: item.name,
-      path: getDriveItemPath(item),
-      id: item.id,
-    })));
-  }
-
-  return items;
+  return (recentJson.value ?? []).filter(item => item?.file);
 }
 
-async function crawlForWorkbook(accessToken, fileName, logPrefix, startLocation) {
-  const startItem = await getCrawlStartItem(accessToken, startLocation, logPrefix);
+async function crawlForWorkbook(accessToken, fileName, startLocation) {
+  const startItem = await getCrawlStartItem(accessToken, startLocation);
   if (!startItem?.id) {
     return null;
   }
@@ -572,9 +522,8 @@ async function crawlForWorkbook(accessToken, fileName, logPrefix, startLocation)
 
     visited.add(current.id);
     processedFolders += 1;
-    console.log(`${logPrefix} scanning folder ${current.path}`);
 
-    const children = await listDriveChildren(accessToken, current.id, logPrefix);
+    const children = await listDriveChildren(accessToken, current.id);
     for (const item of children) {
       if (item?.file && item?.name?.toLowerCase() === fileName.toLowerCase()) {
         return item;
@@ -586,16 +535,13 @@ async function crawlForWorkbook(accessToken, fileName, logPrefix, startLocation)
     }
   }
 
-  console.log(`${logPrefix} found no workbook after scanning ${processedFolders} folders`);
   return null;
 }
 
-async function getCrawlStartItem(accessToken, startLocation, logPrefix) {
+async function getCrawlStartItem(accessToken, startLocation) {
   if (startLocation === 'root') {
     const response = await graphGet(accessToken, `${GRAPH_BASE}/me/drive/root?$select=id,name,parentReference,folder`);
     if (!response.ok) {
-      const error = await response.json().catch(() => null);
-      console.log(`${logPrefix} root lookup failed (${response.status}):`, error?.error?.message ?? error ?? 'unknown error');
       return null;
     }
 
@@ -605,8 +551,6 @@ async function getCrawlStartItem(accessToken, startLocation, logPrefix) {
   if (startLocation === 'documents') {
     const response = await graphGet(accessToken, `${GRAPH_BASE}/me/drive/special/documents?$select=id,name,parentReference,folder`);
     if (!response.ok) {
-      const error = await response.json().catch(() => null);
-      console.log(`${logPrefix} documents lookup failed (${response.status}):`, error?.error?.message ?? error ?? 'unknown error');
       return null;
     }
 
@@ -616,15 +560,13 @@ async function getCrawlStartItem(accessToken, startLocation, logPrefix) {
   return null;
 }
 
-async function listDriveChildren(accessToken, itemId, logPrefix) {
+async function listDriveChildren(accessToken, itemId) {
   const items = [];
   let nextUrl = `${GRAPH_BASE}/me/drive/items/${encodeURIComponent(itemId)}/children?$select=id,name,parentReference,folder,file`;
 
   while (nextUrl) {
     const response = await graphGet(accessToken, nextUrl);
     if (!response.ok) {
-      const error = await response.json().catch(() => null);
-      console.log(`${logPrefix} children lookup failed (${response.status}):`, error?.error?.message ?? error ?? 'unknown error');
       return items;
     }
 
@@ -655,36 +597,4 @@ function joinOneDrivePath(folderPath, fileName) {
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function readMicrosoftAccountFromCache(cache) {
-  const payload = decodeJwtPayload(cache?.id_token) ?? decodeJwtPayload(cache?.access_token);
-  if (!payload) {
-    return null;
-  }
-
-  return {
-    name: payload.name ?? null,
-    email: payload.preferred_username ?? payload.upn ?? payload.email ?? null,
-    oid: payload.oid ?? payload.sub ?? null,
-  };
-}
-
-function decodeJwtPayload(token) {
-  if (!token || typeof token !== 'string') {
-    return null;
-  }
-
-  const [, payload] = token.split('.');
-  if (!payload) {
-    return null;
-  }
-
-  try {
-    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
-    return JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
-  } catch {
-    return null;
-  }
 }

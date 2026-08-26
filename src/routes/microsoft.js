@@ -70,7 +70,6 @@ function microsoftPage() {
     <button class="btn secondary" id="disconnectBtn">Disconnect</button>
 
     <div class="panel">
-      <div class="row"><strong>Connected account:</strong> <span id="accountInfo"></span></div>
       <div class="row"><strong>Workbook path:</strong> <span id="workbookPath"></span></div>
       <div class="row"><strong>Table name:</strong> <span id="tableName"></span></div>
       <div class="row"><strong>QR folder:</strong> <span id="qrFolderPath"></span></div>
@@ -84,7 +83,6 @@ function microsoftPage() {
     async function refreshStatus() {
       const res = await fetch('/microsoft/status');
       const data = await res.json();
-      $('accountInfo').textContent = data.account?.email || data.account?.name || 'Unknown';
       $('workbookPath').textContent = data.workbookPath || 'Not configured';
       $('tableName').textContent = data.tableName || 'Not configured';
       $('qrFolderPath').textContent = data.qrFolderPath || 'Not configured';
