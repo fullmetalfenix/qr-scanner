@@ -10,5 +10,5 @@ Then set:
 
 Microsoft Graph POC notes:
 - Store the token cache here as ./secrets/microsoft-graph-token.json
-- Configure your app with MICROSOFT_GRAPH_CLIENT_ID and the OneDrive workbook path
-- Open /microsoft in the app to connect a personal Microsoft account with device-code sign in
+- Configure your app with MICROSOFT_GRAPH_CLIENT_ID, MICROSOFT_GRAPH_LIST_SITE_ID, and MICROSOFT_GRAPH_LIST_ID
+- Open /microsoft in the app to connect a Microsoft 365 business account with device-code sign in

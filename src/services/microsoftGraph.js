@@ -10,7 +10,7 @@ let pendingDeviceCode = null;
 let pollingPromise = null;
 
 export function isMicrosoftGraphConfigured() {
-  return Boolean(config.microsoftGraphClientId && config.microsoftGraphWorkbookPath && config.microsoftGraphTableName);
+  return Boolean(config.microsoftGraphClientId && config.microsoftGraphListSiteId && config.microsoftGraphListId);
 }
 
 export function getMicrosoftGraphStatus() {
@@ -19,8 +19,9 @@ export function getMicrosoftGraphStatus() {
   return {
     configured: isMicrosoftGraphConfigured(),
     tenantId: config.microsoftGraphTenantId,
-    workbookPath: config.microsoftGraphWorkbookPath,
-    tableName: config.microsoftGraphTableName,
+    listSiteId: config.microsoftGraphListSiteId,
+    listId: config.microsoftGraphListId,
+    listName: config.microsoftGraphListName,
     qrFolderPath: config.microsoftGraphQrFolderPath,
     connected,
     tokenCachePath: TOKEN_CACHE_PATH,
@@ -79,6 +80,142 @@ export async function disconnectMicrosoftGraph() {
   }
 }
 
+export async function getMicrosoftGraphDiagnostics() {
+  const diagnostics = {
+    configured: isMicrosoftGraphConfigured(),
+    connected: Boolean(readTokenCache()?.refresh_token),
+    checks: {
+      token: { ok: false },
+      site: { ok: false },
+      list: { ok: false },
+      fields: { ok: false, missing: [] },
+    },
+  };
+
+  if (!diagnostics.configured) {
+    return {
+      ...diagnostics,
+      ok: false,
+      message: 'Microsoft Graph is not configured. Set MICROSOFT_GRAPH_CLIENT_ID, MICROSOFT_GRAPH_LIST_SITE_ID, and MICROSOFT_GRAPH_LIST_ID.',
+    };
+  }
+
+  let accessToken;
+  try {
+    accessToken = await getValidAccessToken();
+    diagnostics.checks.token = { ok: true };
+  } catch (error) {
+    return {
+      ...diagnostics,
+      ok: false,
+      message: error?.message ?? 'Microsoft Graph token validation failed',
+    };
+  }
+
+  const siteResponse = await graphGet(
+    accessToken,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}?$select=id,displayName,webUrl`
+  );
+  if (!siteResponse.ok) {
+    const siteError = await siteResponse.json().catch(() => null);
+    return {
+      ...diagnostics,
+      ok: false,
+      checks: {
+        ...diagnostics.checks,
+        site: {
+          ok: false,
+          error: siteError?.error?.message ?? 'Unable to access site',
+        },
+      },
+      message: 'Site check failed',
+    };
+  }
+
+  const site = await siteResponse.json();
+  diagnostics.checks.site = {
+    ok: true,
+    id: site.id,
+    displayName: site.displayName,
+    webUrl: site.webUrl,
+  };
+
+  const listResponse = await graphGet(
+    accessToken,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/lists/${encodeURIComponent(config.microsoftGraphListId)}?$select=id,name,displayName,webUrl`
+  );
+  if (!listResponse.ok) {
+    const listError = await listResponse.json().catch(() => null);
+    return {
+      ...diagnostics,
+      ok: false,
+      checks: {
+        ...diagnostics.checks,
+        site: diagnostics.checks.site,
+        list: {
+          ok: false,
+          error: listError?.error?.message ?? 'Unable to access list',
+        },
+      },
+      message: 'List check failed',
+    };
+  }
+
+  const list = await listResponse.json();
+  diagnostics.checks.list = {
+    ok: true,
+    id: list.id,
+    name: list.name,
+    displayName: list.displayName,
+    webUrl: list.webUrl,
+  };
+
+  const columnsResponse = await graphGet(
+    accessToken,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/lists/${encodeURIComponent(config.microsoftGraphListId)}/columns?$select=name,displayName`
+  );
+  if (!columnsResponse.ok) {
+    const columnsError = await columnsResponse.json().catch(() => null);
+    diagnostics.checks.fields = {
+      ok: false,
+      missing: [],
+      error: columnsError?.error?.message ?? 'Unable to read list columns',
+    };
+    return {
+      ...diagnostics,
+      ok: false,
+      checks: diagnostics.checks,
+      message: 'Field validation failed',
+    };
+  }
+
+  const columnsJson = await columnsResponse.json();
+  const availableFieldNames = new Set((columnsJson.value ?? []).map(column => String(column.name ?? '')));
+  const requiredFieldNames = [
+    config.microsoftGraphListFieldCompanyName,
+    config.microsoftGraphListFieldAddress,
+    config.microsoftGraphListFieldContactName,
+    config.microsoftGraphListFieldContactEmail,
+    config.microsoftGraphListFieldTimeCreated,
+    config.microsoftGraphListFieldDocumentLink,
+  ].filter(Boolean);
+
+  const missingFieldNames = requiredFieldNames.filter(fieldName => !availableFieldNames.has(fieldName));
+  diagnostics.checks.fields = {
+    ok: missingFieldNames.length === 0,
+    missing: missingFieldNames,
+    required: requiredFieldNames,
+  };
+
+  return {
+    ...diagnostics,
+    ok: diagnostics.checks.fields.ok,
+    message: diagnostics.checks.fields.ok
+      ? 'Microsoft List diagnostics passed'
+      : 'List is reachable but one or more configured field internal names are missing',
+  };
+}
+
 export async function syncCompanyToMicrosoftGraph({ company, qrDiskPath, qrFileName }) {
   if (!isMicrosoftGraphConfigured()) {
     return { skipped: true, reason: 'graph_not_configured' };
@@ -86,44 +223,31 @@ export async function syncCompanyToMicrosoftGraph({ company, qrDiskPath, qrFileN
 
   try {
     const accessToken = await getValidAccessToken();
-    await ensureOneDriveFolderPath(accessToken, config.microsoftGraphQrFolderPath);
-    const qrUpload = await uploadQrToOneDrive(accessToken, qrDiskPath, qrFileName);
-    const documentLink = qrUpload.webUrl ?? qrUpload['@microsoft.graph.downloadUrl'] ?? null;
+    const listItem = await createMicrosoftListItem(accessToken, company);
+    const attachmentUpload = await uploadQrAsListAttachment(accessToken, listItem.id, qrDiskPath, qrFileName);
+    const documentLink = attachmentUpload.webUrl ?? attachmentUpload['@microsoft.graph.downloadUrl'] ?? null;
 
-    if (!documentLink) {
-      return {
-        skipped: false,
-        rowAdded: false,
-        warning: 'QR uploaded to OneDrive, but no document link was returned.',
-        qrUpload,
-      };
+    if (documentLink) {
+      await updateMicrosoftListDocumentLink(accessToken, listItem.id, documentLink);
     }
-
-    const workbookItem = await getWorkbookItem(accessToken, config.microsoftGraphWorkbookPath);
-
-    await appendExcelRow(accessToken, workbookItem.id, [
-      company.name,
-      company.address,
-      company.contactName,
-      company.contactEmail,
-      company.createdAt,
-      documentLink,
-    ]);
 
     return {
       skipped: false,
       rowAdded: true,
+      itemCreated: true,
+      listItemId: listItem.id,
       documentLink,
-      qrUpload: {
-        id: qrUpload.id,
-        name: qrUpload.name,
-        webUrl: qrUpload.webUrl,
+      qrAttachment: {
+        id: attachmentUpload.id,
+        name: attachmentUpload.name,
+        webUrl: attachmentUpload.webUrl,
       },
     };
   } catch (error) {
     return {
       skipped: false,
       rowAdded: false,
+      itemCreated: false,
       warning: error?.message ?? 'Microsoft Graph sync failed',
     };
   }
@@ -214,99 +338,88 @@ async function getValidAccessToken() {
   return json.access_token;
 }
 
-async function uploadQrToOneDrive(accessToken, qrDiskPath, qrFileName) {
-  const fileBytes = readFileSync(qrDiskPath);
-  const targetPath = joinOneDrivePath(config.microsoftGraphQrFolderPath, qrFileName);
-  const response = await fetch(`${GRAPH_BASE}/me/drive/root:/${encodeOneDrivePath(targetPath)}:/content`, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'image/png',
-    },
-    body: fileBytes,
-  });
+async function createMicrosoftListItem(accessToken, company) {
+  const fields = {
+    [config.microsoftGraphListFieldCompanyName]: company.name,
+    [config.microsoftGraphListFieldAddress]: company.address,
+    [config.microsoftGraphListFieldContactName]: company.contactName,
+    [config.microsoftGraphListFieldContactEmail]: company.contactEmail,
+    [config.microsoftGraphListFieldTimeCreated]: company.createdAt,
+  };
 
-  const json = await response.json();
+  const response = await fetch(
+    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/lists/${encodeURIComponent(config.microsoftGraphListId)}/items`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ fields }),
+    }
+  );
+
+  const json = await response.json().catch(() => null);
   if (!response.ok) {
-    throw new Error(json.error?.message ?? 'Failed to upload QR code to OneDrive');
+    throw new Error(json?.error?.message ?? 'Failed to create Microsoft List item');
   }
 
   return json;
 }
 
-async function getWorkbookItem(accessToken, workbookPath) {
-  if (looksLikeUrl(workbookPath)) {
-    const sharedItem = await getWorkbookItemByUrl(accessToken, workbookPath);
-    if (sharedItem) {
-      return sharedItem;
+async function uploadQrAsListAttachment(accessToken, listItemId, qrDiskPath, qrFileName) {
+  const attachmentFolderPath = `/Lists/${config.microsoftGraphListName}/Attachments/${listItemId}`;
+  await ensureSiteDriveFolderPath(accessToken, attachmentFolderPath);
+
+  const fileBytes = readFileSync(qrDiskPath);
+  const uploadPath = `${attachmentFolderPath}/${qrFileName}`;
+  const response = await fetch(
+    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root:/${encodeOneDrivePath(uploadPath)}:/content`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'image/png',
+      },
+      body: fileBytes,
     }
+  );
+
+  const json = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(json?.error?.message ?? 'Failed to upload QR attachment to Microsoft List item');
   }
 
-  const normalizedWorkbookPath = normalizeOneDrivePath(workbookPath);
-  const fileName = getWorkbookReferenceFileName(workbookPath) ?? normalizedWorkbookPath.split('/').filter(Boolean).pop();
-  const directUrl = `${GRAPH_BASE}/me/drive/root:/${encodeOneDrivePath(normalizedWorkbookPath)}:`;
-
-  if (!looksLikeOfficeDocUrl(workbookPath)) {
-    const directResponse = await graphGet(accessToken, directUrl);
-    if (directResponse.ok) {
-      return directResponse.json();
-    }
-  }
-
-  if (!fileName) {
-    throw new Error(`Workbook path is invalid: ${workbookPath}`);
-  }
-
-  const exactMatches = await searchDriveItems(accessToken, fileName);
-  const preferredExactMatch = selectWorkbookMatch(exactMatches, fileName, normalizedWorkbookPath);
-  if (preferredExactMatch) {
-    return preferredExactMatch;
-  }
-
-  const fileStem = fileName.replace(/\.[^.]+$/, '');
-  const stemMatches = fileStem && fileStem !== fileName
-    ? await searchDriveItems(accessToken, fileStem)
-    : [];
-  const preferredStemMatch = selectWorkbookMatch(stemMatches, fileName, normalizedWorkbookPath);
-  if (preferredStemMatch) {
-    return preferredStemMatch;
-  }
-
-  const recentMatches = await getRecentDriveItems(accessToken);
-  const preferredRecentMatch = selectWorkbookMatch(recentMatches, fileName, normalizedWorkbookPath);
-  if (preferredRecentMatch) {
-    return preferredRecentMatch;
-  }
-
-  const crawledDocumentsMatch = await crawlForWorkbook(accessToken, fileName, 'documents');
-  if (crawledDocumentsMatch) {
-    return crawledDocumentsMatch;
-  }
-
-  const crawledRootMatch = await crawlForWorkbook(accessToken, fileName, 'root');
-  if (crawledRootMatch) {
-    return crawledRootMatch;
-  }
-
-  throw new Error(`Workbook not found at ${normalizedWorkbookPath}. Graph can access your drive, but it does not see a file named ${fileName}.`);
+  return json;
 }
 
-async function getWorkbookItemByUrl(accessToken, workbookUrl) {
-  const shareId = encodeSharingUrl(workbookUrl);
-  const response = await graphGet(
-    accessToken,
-    `${GRAPH_BASE}/shares/${shareId}/driveItem?$select=id,name,webUrl,parentReference,file`
+async function updateMicrosoftListDocumentLink(accessToken, listItemId, documentLink) {
+  const fieldName = config.microsoftGraphListFieldDocumentLink;
+  if (!fieldName) {
+    return;
+  }
+
+  const response = await fetch(
+    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/lists/${encodeURIComponent(config.microsoftGraphListId)}/items/${encodeURIComponent(listItemId)}/fields`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        [fieldName]: documentLink,
+      }),
+    }
   );
 
   if (!response.ok) {
-    return null;
+    const json = await response.json().catch(() => null);
+    throw new Error(json?.error?.message ?? 'List item was created but failed to update document link field');
   }
-
-  const item = await response.json();
-  return item?.file ? item : null;
 }
 
-async function ensureOneDriveFolderPath(accessToken, folderPath) {
+async function ensureSiteDriveFolderPath(accessToken, folderPath) {
   const segments = folderPath
     .split('/')
     .filter(Boolean);
@@ -314,7 +427,11 @@ async function ensureOneDriveFolderPath(accessToken, folderPath) {
   let currentPath = '';
   for (const segment of segments) {
     const nextPath = `${currentPath}/${segment}`;
-    const existing = await graphGet(accessToken, `${GRAPH_BASE}/me/drive/root:/${encodeOneDrivePath(nextPath)}:`);
+    const existing = await graphGet(
+      accessToken,
+      `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root:/${encodeOneDrivePath(nextPath)}:`
+    );
+
     if (existing.ok) {
       currentPath = nextPath;
       continue;
@@ -322,13 +439,13 @@ async function ensureOneDriveFolderPath(accessToken, folderPath) {
 
     if (existing.status !== 404) {
       const text = await existing.text();
-      throw new Error(`Failed to check OneDrive folder ${nextPath}: ${text}`);
+      throw new Error(`Failed to check List attachment folder ${nextPath}: ${text}`);
     }
 
     const parentPath = currentPath || '/';
     const createUrl = currentPath
-      ? `${GRAPH_BASE}/me/drive/root:/${encodeOneDrivePath(currentPath)}:/children`
-      : `${GRAPH_BASE}/me/drive/root/children`;
+      ? `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root:/${encodeOneDrivePath(currentPath)}:/children`
+      : `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root/children`;
 
     const createResponse = await fetch(createUrl, {
       method: 'POST',
@@ -345,44 +462,11 @@ async function ensureOneDriveFolderPath(accessToken, folderPath) {
 
     if (!createResponse.ok) {
       const text = await createResponse.text();
-      throw new Error(`Failed to create OneDrive folder ${nextPath} (parent ${parentPath}): ${text}`);
+      throw new Error(`Failed to create List attachment folder ${nextPath} (parent ${parentPath}): ${text}`);
     }
 
     currentPath = nextPath;
   }
-}
-
-async function appendExcelRow(accessToken, workbookItemId, rowValues) {
-  const tableName = encodeURIComponent(config.microsoftGraphTableName);
-  const tableCheck = await graphGet(
-    accessToken,
-    `${GRAPH_BASE}/me/drive/items/${encodeURIComponent(workbookItemId)}/workbook/tables/${tableName}`
-  );
-
-  if (tableCheck.status === 404) {
-    throw new Error(`Excel table '${config.microsoftGraphTableName}' was not found in ${config.microsoftGraphWorkbookPath}`);
-  }
-
-  if (!tableCheck.ok) {
-    const tableError = await tableCheck.json().catch(() => null);
-    throw new Error(tableError?.error?.message ?? `Failed to access Excel table '${config.microsoftGraphTableName}'`);
-  }
-
-  const response = await fetch(`${GRAPH_BASE}/me/drive/items/${encodeURIComponent(workbookItemId)}/workbook/tables/${tableName}/rows/add`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ values: [rowValues] }),
-  });
-
-  const json = await response.json();
-  if (!response.ok) {
-    throw new Error(json.error?.message ?? 'Failed to append row to Excel');
-  }
-
-  return json;
 }
 
 async function graphGet(accessToken, url) {
@@ -418,181 +502,6 @@ function encodeOneDrivePath(oneDrivePath) {
     .filter(Boolean)
     .map(segment => encodeURIComponent(segment))
     .join('/');
-}
-
-function normalizeOneDrivePath(oneDrivePath) {
-  if (looksLikeOfficeDocUrl(oneDrivePath)) {
-    return String(oneDrivePath);
-  }
-
-  const normalized = `/${String(oneDrivePath ?? '')
-    .replace(/^https?:\/\/[^/]+/i, '')
-    .replace(/^\/personal\/[^/]+/i, '')
-    .replace(/^\/+/, '')}`;
-
-  return normalized.replace(/\/+/g, '/').replace(/\/$/, '');
-}
-
-function escapeGraphSearchTerm(value) {
-  return String(value ?? '').replace(/'/g, "''");
-}
-
-function looksLikeUrl(value) {
-  return /^https?:\/\//i.test(String(value ?? '').trim());
-}
-
-function looksLikeOfficeDocUrl(value) {
-  return /\/(_layouts\/15\/Doc\.aspx)(\?|$)/i.test(String(value ?? ''));
-}
-
-function getWorkbookReferenceFileName(value) {
-  const stringValue = String(value ?? '').trim();
-
-  if (looksLikeUrl(stringValue)) {
-    try {
-      const url = new URL(stringValue);
-      const fileParam = url.searchParams.get('file');
-      if (fileParam) {
-        return fileParam;
-      }
-    } catch {
-      // ignore malformed URL
-    }
-  }
-
-  return stringValue.split('/').filter(Boolean).pop() ?? null;
-}
-
-function encodeSharingUrl(url) {
-  const base64 = Buffer.from(String(url), 'utf8').toString('base64');
-  const base64Url = base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-  return `u!${base64Url}`;
-}
-
-function getDriveItemPath(item) {
-  const parentPath = item?.parentReference?.path ?? '';
-  const rootPrefix = '/drive/root:';
-  const normalizedParent = parentPath.startsWith(rootPrefix)
-    ? parentPath.slice(rootPrefix.length)
-    : parentPath;
-
-  return `${normalizedParent || ''}/${item?.name ?? ''}`.replace(/\/+/g, '/');
-}
-
-async function searchDriveItems(accessToken, searchTerm) {
-  const searchUrl = `${GRAPH_BASE}/me/drive/root/search(q='${escapeGraphSearchTerm(searchTerm)}')?$select=id,name,webUrl,parentReference,file`;
-
-  const searchResponse = await graphGet(accessToken, searchUrl);
-  if (!searchResponse.ok) {
-    return [];
-  }
-
-  const searchJson = await searchResponse.json();
-  return (searchJson.value ?? []).filter(item => item?.file);
-}
-
-async function getRecentDriveItems(accessToken) {
-  const recentUrl = `${GRAPH_BASE}/me/drive/recent?$select=id,name,webUrl,parentReference,file`;
-
-  const recentResponse = await graphGet(accessToken, recentUrl);
-  if (!recentResponse.ok) {
-    return [];
-  }
-
-  const recentJson = await recentResponse.json();
-  return (recentJson.value ?? []).filter(item => item?.file);
-}
-
-async function crawlForWorkbook(accessToken, fileName, startLocation) {
-  const startItem = await getCrawlStartItem(accessToken, startLocation);
-  if (!startItem?.id) {
-    return null;
-  }
-
-  const queue = [{ id: startItem.id, path: getDriveItemPath(startItem) || '/' }];
-  const visited = new Set();
-  const maxFolders = 200;
-  let processedFolders = 0;
-
-  while (queue.length > 0 && processedFolders < maxFolders) {
-    const current = queue.shift();
-    if (!current || visited.has(current.id)) {
-      continue;
-    }
-
-    visited.add(current.id);
-    processedFolders += 1;
-
-    const children = await listDriveChildren(accessToken, current.id);
-    for (const item of children) {
-      if (item?.file && item?.name?.toLowerCase() === fileName.toLowerCase()) {
-        return item;
-      }
-
-      if (item?.folder && item?.id && !visited.has(item.id)) {
-        queue.push({ id: item.id, path: getDriveItemPath(item) });
-      }
-    }
-  }
-
-  return null;
-}
-
-async function getCrawlStartItem(accessToken, startLocation) {
-  if (startLocation === 'root') {
-    const response = await graphGet(accessToken, `${GRAPH_BASE}/me/drive/root?$select=id,name,parentReference,folder`);
-    if (!response.ok) {
-      return null;
-    }
-
-    return response.json();
-  }
-
-  if (startLocation === 'documents') {
-    const response = await graphGet(accessToken, `${GRAPH_BASE}/me/drive/special/documents?$select=id,name,parentReference,folder`);
-    if (!response.ok) {
-      return null;
-    }
-
-    return response.json();
-  }
-
-  return null;
-}
-
-async function listDriveChildren(accessToken, itemId) {
-  const items = [];
-  let nextUrl = `${GRAPH_BASE}/me/drive/items/${encodeURIComponent(itemId)}/children?$select=id,name,parentReference,folder,file`;
-
-  while (nextUrl) {
-    const response = await graphGet(accessToken, nextUrl);
-    if (!response.ok) {
-      return items;
-    }
-
-    const json = await response.json();
-    items.push(...(json.value ?? []));
-    nextUrl = json['@odata.nextLink'] ?? null;
-  }
-
-  return items;
-}
-
-function selectWorkbookMatch(items, fileName, normalizedWorkbookPath) {
-  const exactPathMatch = items.find(item => getDriveItemPath(item) === normalizedWorkbookPath);
-  if (exactPathMatch) {
-    return exactPathMatch;
-  }
-
-  const exactNameMatches = items.filter(item => item?.name?.toLowerCase() === fileName.toLowerCase());
-  return exactNameMatches.find(item => getDriveItemPath(item).endsWith(`/${fileName}`))
-    ?? exactNameMatches[0]
-    ?? null;
-}
-
-function joinOneDrivePath(folderPath, fileName) {
-  const safeFolder = folderPath?.trim() ? folderPath.trim() : '/';
-  return `${safeFolder.replace(/\/+$/, '')}/${fileName}`;
 }
 
 function sleep(ms) {

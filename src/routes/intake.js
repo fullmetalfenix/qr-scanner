@@ -375,7 +375,7 @@ function intakePage(token) {
       </div>
       <p class="section-label" style="margin-top:12px">All Extracted Information</p>
       <textarea id="additionalInformationArea" placeholder="Any additional OCR text or notes."></textarea>
-      <button class="btn" id="confirmBtn">Send to Supervisor</button>
+      <button class="btn" id="confirmBtn">Send for Approval</button>
       <button class="btn secondary" id="retryOcrBtn" style="display:none;margin-top:10px">Retry OCR</button>
       <button class="btn secondary" id="reUploadBtn" style="margin-top:10px">Upload a Different Image</button>
     </div>

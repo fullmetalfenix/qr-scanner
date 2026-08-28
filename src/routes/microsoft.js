@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   disconnectMicrosoftGraph,
+  getMicrosoftGraphDiagnostics,
   getMicrosoftGraphStatus,
   startMicrosoftGraphDeviceCodeFlow,
 } from '../services/microsoftGraph.js';
@@ -13,6 +14,18 @@ router.get('/', (_req, res) => {
 
 router.get('/status', (_req, res) => {
   res.json(getMicrosoftGraphStatus());
+});
+
+router.get('/diagnostics', async (_req, res) => {
+  try {
+    const diagnostics = await getMicrosoftGraphDiagnostics();
+    res.status(diagnostics.ok ? 200 : 400).json(diagnostics);
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error?.message ?? 'Failed to run diagnostics',
+    });
+  }
 });
 
 router.post('/connect', async (_req, res) => {
@@ -61,8 +74,8 @@ function microsoftPage() {
 </head>
 <body>
   <div class="card">
-    <h1>Microsoft OneDrive + Excel Sync</h1>
-    <p>Use your personal Microsoft account to upload each generated QR code to OneDrive and append a row to your Excel table.</p>
+    <h1>Microsoft Lists Sync</h1>
+    <p>Connect your Microsoft 365 business account to create a List item for each company and attach the generated QR code image.</p>
 
     <div class="panel" id="statusBox">Loading status…</div>
 
@@ -70,8 +83,9 @@ function microsoftPage() {
     <button class="btn secondary" id="disconnectBtn">Disconnect</button>
 
     <div class="panel">
-      <div class="row"><strong>Workbook path:</strong> <span id="workbookPath"></span></div>
-      <div class="row"><strong>Table name:</strong> <span id="tableName"></span></div>
+      <div class="row"><strong>Site ID:</strong> <span id="listSiteId"></span></div>
+      <div class="row"><strong>List ID:</strong> <span id="listId"></span></div>
+      <div class="row"><strong>List name:</strong> <span id="listName"></span></div>
       <div class="row"><strong>QR folder:</strong> <span id="qrFolderPath"></span></div>
       <div class="row muted">If you have not connected yet, click Connect and follow the device-code prompt from Microsoft.</div>
     </div>
@@ -83,14 +97,15 @@ function microsoftPage() {
     async function refreshStatus() {
       const res = await fetch('/microsoft/status');
       const data = await res.json();
-      $('workbookPath').textContent = data.workbookPath || 'Not configured';
-      $('tableName').textContent = data.tableName || 'Not configured';
+      $('listSiteId').textContent = data.listSiteId || 'Not configured';
+      $('listId').textContent = data.listId || 'Not configured';
+      $('listName').textContent = data.listName || 'Not configured';
       $('qrFolderPath').textContent = data.qrFolderPath || 'Not configured';
 
       if (!data.configured) {
-        $('statusBox').innerHTML = 'Microsoft Graph is not configured yet. Add MICROSOFT_GRAPH_CLIENT_ID and workbook settings.';
+        $('statusBox').innerHTML = 'Microsoft Graph is not configured yet. Add MICROSOFT_GRAPH_CLIENT_ID and Microsoft List settings.';
       } else if (data.connected) {
-        $('statusBox').innerHTML = 'Connected. QR uploads and Excel row writes will run automatically on the next company creation.';
+        $('statusBox').innerHTML = 'Connected. List item creation and QR attachment will run automatically on the next company creation.';
       } else if (data.pendingAuth) {
         $('statusBox').innerHTML = 'Pending sign-in. Go to <a href="' + data.pendingAuth.verificationUri + '" target="_blank" rel="noreferrer">' + data.pendingAuth.verificationUri + '</a> and enter code <code>' + data.pendingAuth.userCode + '</code>.';
       } else {
