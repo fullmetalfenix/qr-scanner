@@ -5,6 +5,120 @@ import { config } from '../config.js';
 const NOT_VISIBLE = 'Not Visible';
 
 /**
+ * Sends up to 10 images to Gemini and returns a summary + CSV of medical goods identified.
+ * Returns { summary, csvText, rows } where rows = [{ itemName, itemQuantity, confidenceScore }].
+ */
+export async function analyzeMixedPallet(imagePaths) {
+  if (!config.geminiApiKey) {
+    throw new Error('GOOGLE_GENAI_API_KEY (or GEMINI_API_KEY) is not configured');
+  }
+
+  const imageParts = imagePaths.map(p => ({
+    inlineData: {
+      mimeType: mimeTypeForImage(p),
+      data: readFileSync(p).toString('base64'),
+    },
+  }));
+
+  const prompt = [
+    'You are analyzing photos of a donation pallet or collection of medical goods.',
+    'ONLY identify medical goods, medical devices, and medical supplies.',
+    'IGNORE and EXCLUDE: pallets, boxes/shipping materials, packing foam/wrap, furniture,',
+    'shelving, carts, or anything that is not a medical good.',
+    '',
+    'Return ONLY valid JSON (no markdown, no extra text) with exactly two keys:',
+    '  "summary": a plain-English paragraph summarizing what medical goods are present overall.',
+    '  "items": an array of objects, each with:',
+    '    "itemName": string — the name/description of the medical item',
+    '    "itemQuantity": string — estimated quantity (e.g. "12 boxes", "3 units")',
+    '    "confidenceScore": number between 0 and 1 (e.g. 0.85)',
+    '',
+    'If no medical goods are identifiable, return an empty items array and say so in summary.',
+  ].join('\n');
+
+  const modelCandidates = candidateGeminiModels(config.geminiModel);
+  let json = null;
+  let lastError = null;
+
+  for (const modelName of modelCandidates) {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${config.geminiApiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }, ...imageParts] }],
+          generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+        }),
+      }
+    );
+
+    if (response.ok) {
+      json = await response.json();
+      break;
+    }
+
+    const errText = await response.text();
+    lastError = `Gemini model '${modelName}' failed (${response.status}): ${errText}`;
+    if (response.status !== 404) {
+      throw new Error(`Gemini API error ${response.status}: ${errText}`);
+    }
+  }
+
+  if (!json) {
+    throw new Error(lastError ?? 'Gemini API error: no model returned a successful response');
+  }
+
+  const modelText = extractGeminiText(json);
+  let parsed = null;
+
+  try {
+    parsed = JSON.parse(modelText);
+  } catch {
+    const fenced = modelText.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+    if (fenced?.[1]) {
+      try { parsed = JSON.parse(fenced[1]); } catch { /* continue */ }
+    }
+    if (!parsed) {
+      const first = modelText.indexOf('{');
+      const last = modelText.lastIndexOf('}');
+      if (first >= 0 && last > first) {
+        try { parsed = JSON.parse(modelText.slice(first, last + 1)); } catch { /* continue */ }
+      }
+    }
+  }
+
+  const summary = typeof parsed?.summary === 'string' ? parsed.summary.trim() : modelText.trim();
+  const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+
+  const rows = rawItems.map(item => ({
+    itemName: String(item.itemName ?? item.name ?? '').trim(),
+    itemQuantity: String(item.itemQuantity ?? item.quantity ?? '').trim(),
+    confidenceScore: typeof item.confidenceScore === 'number'
+      ? Math.round(item.confidenceScore * 100) / 100
+      : parseFloat(item.confidenceScore) || 0,
+  })).filter(r => r.itemName.length > 0);
+
+  const csvLines = [
+    'item name,item quantity,confidence score',
+    ...rows.map(r =>
+      [csvEscape(r.itemName), csvEscape(r.itemQuantity), String(r.confidenceScore)].join(',')
+    ),
+  ];
+  const csvText = csvLines.join('\r\n');
+
+  return { summary, csvText, rows };
+}
+
+function csvEscape(value) {
+  const str = String(value ?? '');
+  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    return '"' + str.replace(/"/g, '""') + '"';
+  }
+  return str;
+}
+
+/**
  * Calls Google Vision Document Text Detection on a local image file.
  * Returns extracted text and parsed expiration-label fields.
  */

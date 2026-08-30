@@ -1,10 +1,38 @@
 import { Router } from 'express';
+import { getAllSubmissions } from '../models/submission.js';
+import { getCompanyById } from '../models/company.js';
 
 const router = Router();
 
 // GET /admin/setup — serve company setup form
 router.get('/setup', (_req, res) => {
   res.send(setupPage());
+});
+
+// GET /admin/submissions — view intake submissions
+router.get('/submissions', (_req, res) => {
+  const rows = getAllSubmissions()
+    .slice()
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .map(submission => {
+      const company = getCompanyById(submission.companyId);
+      const confirmed = submission.confirmedFields || {};
+      return {
+        id: submission.id,
+        createdAt: submission.createdAt,
+        status: submission.status,
+        companyFromToken: company?.name ?? 'Unknown',
+        companyName: typeof submission.companyName === 'string' ? submission.companyName : '',
+        quantity: typeof submission.quantity === 'string' ? submission.quantity : '',
+        expirationDate: confirmed.expirationDate ?? 'Not Visible',
+        lotNumber: confirmed.lotNumber ?? 'Not Visible',
+        serialNumber: confirmed.serialNumber ?? 'Not Visible',
+        modelNumber: confirmed.modelNumber ?? 'Not Visible',
+        manufacturer: confirmed.manufacturer ?? 'Not Visible',
+      };
+    });
+
+  res.send(submissionsPage(rows));
 });
 
 export default router;
@@ -131,6 +159,7 @@ function setupPage() {
     <h1>Company Setup</h1>
     <p class="subtitle">Create a new company, generate a QR code, and optionally sync the record to Microsoft Lists with the QR attached.</p>
     <p class="link-row"><a href="/microsoft" target="_blank" rel="noreferrer">Connect Microsoft account</a></p>
+    <p class="link-row"><a href="/admin/submissions">View intake submissions</a></p>
 
     <form id="setupForm">
       <div class="form-group">
@@ -250,4 +279,118 @@ function setupPage() {
   </script>
 </body>
 </html>`;
+}
+
+function submissionsPage(rows) {
+  const bodyRows = rows.length
+    ? rows.map(row => (
+      '<tr>' +
+        '<td>' + escapeHtml(row.createdAt || '') + '</td>' +
+        '<td>' + escapeHtml(row.status || '') + '</td>' +
+        '<td>' + escapeHtml(row.companyFromToken || '') + '</td>' +
+        '<td>' + escapeHtml(row.companyName || '') + '</td>' +
+        '<td>' + escapeHtml(row.quantity || '') + '</td>' +
+        '<td>' + escapeHtml(row.expirationDate || '') + '</td>' +
+        '<td>' + escapeHtml(row.lotNumber || '') + '</td>' +
+        '<td>' + escapeHtml(row.serialNumber || '') + '</td>' +
+        '<td>' + escapeHtml(row.modelNumber || '') + '</td>' +
+        '<td>' + escapeHtml(row.manufacturer || '') + '</td>' +
+        '<td style="font-size:.75rem;word-break:break-all">' + escapeHtml(row.id || '') + '</td>' +
+      '</tr>'
+    )).join('')
+    : '<tr><td colspan="11" style="text-align:center;color:#6b7280">No submissions yet.</td></tr>';
+
+  return /* html */ `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Intake Submissions — QR Scanner</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #f9fafb;
+      color: #111827;
+      padding: 18px;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 1.2rem; }
+    a { color: #2563eb; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .table-wrap {
+      width: 100%;
+      overflow: auto;
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+    }
+    table {
+      width: 100%;
+      min-width: 1120px;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
+    th, td {
+      padding: 10px 8px;
+      border-bottom: 1px solid #e5e7eb;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: #f3f4f6;
+      font-weight: 600;
+      z-index: 1;
+    }
+    tr:hover td { background: #f9fafb; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>Intake Submissions</h1>
+    <a href="/admin/setup">Back to company setup</a>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Created</th>
+          <th>Status</th>
+          <th>Company (Token)</th>
+          <th>Company Name (Form)</th>
+          <th>Quantity</th>
+          <th>Expiration Date</th>
+          <th>Lot Number</th>
+          <th>Serial Number</th>
+          <th>Model Number</th>
+          <th>Manufacturer</th>
+          <th>Submission ID</th>
+        </tr>
+      </thead>
+      <tbody>${bodyRows}</tbody>
+    </table>
+  </div>
+</body>
+</html>`;
+}
+
+function escapeHtml(value) {
+  const text = String(value ?? '');
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }

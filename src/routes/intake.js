@@ -2,8 +2,8 @@ import { Router } from 'express';
 import { validateToken } from '../models/qrToken.js';
 import { createSubmission, updateSubmissionStatus, getSubmissionById, SubmissionStatus } from '../models/submission.js';
 import { getCompanyById } from '../models/company.js';
-import { uploadMiddleware } from '../middleware/upload.js';
-import { extractTextFromImage } from '../services/ocr.js';
+import { uploadMiddleware, uploadMultipleMiddleware } from '../middleware/upload.js';
+import { extractTextFromImage, analyzeMixedPallet } from '../services/ocr.js';
 import { mkdirSync } from 'fs';
 
 const NOT_VISIBLE = 'Not Visible';
@@ -83,6 +83,8 @@ router.post('/:token/confirm/:submissionId', (req, res) => {
     ? req.body.confirmedText.trim()
     : '';
   const confirmedFields = sanitizeConfirmedFields(req.body?.confirmedFields, confirmedText || submission.ocrText);
+  const companyName = typeof req.body?.companyName === 'string' ? req.body.companyName.trim() : '';
+  const quantity = typeof req.body?.quantity === 'string' ? req.body.quantity.trim() : '';
 
   if (!confirmedText && !req.body?.confirmedFields) {
     return res.status(400).json({ error: 'Provide confirmed fields to confirm the OCR result' });
@@ -93,6 +95,8 @@ router.post('/:token/confirm/:submissionId', (req, res) => {
       ? (confirmedText || submission.ocrText)
       : confirmedFields.additionalInformation,
     confirmedFields,
+    companyName: companyName || null,
+    quantity: quantity || null,
   });
 
   res.json({
@@ -101,6 +105,30 @@ router.post('/:token/confirm/:submissionId', (req, res) => {
     confirmedFields: updated.confirmedFields,
     sent: true,
     message: 'Sent for confirmation',
+  });
+});
+
+// POST /intake/:token/mixed-pallet — accept up to 10 images, run Gemini mixed-pallet analysis
+router.post('/:token/mixed-pallet', (req, res) => {
+  const { valid, reason } = validateToken(req.params.token);
+  if (!valid) return res.status(401).json({ error: 'Invalid or expired token', reason });
+
+  uploadMultipleMiddleware(req, res, async (err) => {
+    if (err) {
+      const status = err.message?.includes('Unsupported') ? 415 : 400;
+      return res.status(status).json({ error: err.message });
+    }
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({ error: 'No image files provided' });
+    }
+
+    try {
+      const imagePaths = req.files.map(f => f.path);
+      const result = await analyzeMixedPallet(imagePaths);
+      res.json(result);
+    } catch (e) {
+      res.status(502).json({ error: e.message });
+    }
   });
 });
 
@@ -249,22 +277,31 @@ function intakePage(token) {
     .card {
       background: #fff; border-radius: 12px;
       box-shadow: 0 2px 12px rgba(0,0,0,.1);
-      padding: 24px; width: 100%; max-width: 480px;
+      padding: 24px; width: 100%; max-width: 520px;
     }
+    .choice-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .choice-btn {
+      width: 100%; text-align: left;
+      border: 1px solid #e5e7eb; border-radius: 10px;
+      background: #fff; padding: 14px; cursor: pointer;
+    }
+    .choice-btn strong { display: block; font-size: 1rem; color: #111827; margin-bottom: 4px; }
+    .choice-btn span { color: #4b5563; font-size: 0.9rem; }
+    .choice-btn:hover { border-color: #2563eb; }
     label.upload-box {
       display: flex; flex-direction: column; align-items: center;
       justify-content: center; gap: 12px;
       border: 2px dashed #bbb; border-radius: 8px;
-      padding: 32px 16px; cursor: pointer; transition: border-color .2s;
+      padding: 24px 16px; cursor: pointer; transition: border-color .2s;
     }
     label.upload-box:hover, label.upload-box.has-file { border-color: #2563eb; }
-    label.upload-box svg { width: 48px; height: 48px; color: #999; }
+    label.upload-box svg { width: 44px; height: 44px; color: #999; }
     label.upload-box span { font-size: 0.95rem; color: #555; text-align: center; }
     label.upload-box span.hint { font-size: 0.78rem; color: #aaa; }
     input[type=file] { display: none; }
     #preview { display: none; margin-top: 16px; text-align: center; }
     #preview img { max-width: 100%; max-height: 200px; border-radius: 8px; }
-    #confirmStep { display: none; }
+    #confirmStep, #labelFlow, #mixedFlow, #mixedResultStep, #doneStep { display: none; }
     .section-label {
       font-size: 0.78rem; font-weight: 600; color: #888;
       text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px;
@@ -287,7 +324,7 @@ function intakePage(token) {
       outline: none; border-color: #2563eb;
     }
     textarea {
-      width: 100%; min-height: 180px; padding: 12px;
+      width: 100%; min-height: 140px; padding: 12px;
       border: 1px solid #ddd; border-radius: 8px;
       font-size: 0.95rem; line-height: 1.5; resize: vertical;
     }
@@ -297,6 +334,22 @@ function intakePage(token) {
       border-radius: 8px; padding: 12px 14px; margin-bottom: 12px;
       font-size: 0.88rem; color: #b91c1c;
     }
+    .thumb-grid {
+      margin-top: 14px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+    }
+    .thumb {
+      border: 1px solid #ddd; border-radius: 8px; padding: 6px;
+      background: #fff;
+    }
+    .thumb img { width: 100%; height: 110px; object-fit: cover; border-radius: 6px; display: block; }
+    .thumb button {
+      margin-top: 6px; width: 100%; border: 1px solid #e5e7eb; border-radius: 6px;
+      background: #fff; padding: 6px 8px; color: #374151;
+    }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td { border: 1px solid #e5e7eb; padding: 8px; font-size: 0.85rem; text-align: left; }
+    th { background: #f9fafb; }
     .btn {
       display: block; width: 100%; margin-top: 16px; padding: 14px;
       background: #2563eb; color: #fff; border: none; border-radius: 8px;
@@ -316,77 +369,142 @@ function intakePage(token) {
       vertical-align: middle; margin-right: 6px;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
-    #doneStep { display: none; text-align: center; padding: 16px 0; }
+    #doneStep { text-align: center; padding: 16px 0; }
     #doneStep svg { width: 56px; height: 56px; color: #16a34a; margin-bottom: 12px; }
     #doneStep p { color: #555; font-size: 0.95rem; }
   </style>
 </head>
 <body>
-  <h1>Upload Document</h1>
-  <p class="sub">Take a photo or select an image to submit for processing.</p>
+  <h1>Donation Intake</h1>
+  <p class="sub">Choose intake type, then upload image(s) for OCR analysis.</p>
 
   <div class="card">
-    <!-- Step 1: Upload -->
-    <div id="uploadStep">
-      <form id="uploadForm">
-        <label class="upload-box" id="dropLabel" for="imageInput">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
-              d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>
-          </svg>
-          <span id="labelText">Tap to take a photo or choose a file</span>
-          <span class="hint">JPEG, PNG, WEBP · max 10 MB</span>
-          <input type="file" id="imageInput" name="image" accept="image/*" capture="environment" />
-        </label>
-        <div id="preview"><img id="previewImg" src="" alt="Preview" /></div>
-        <button type="submit" class="btn" id="uploadBtn" disabled>Upload Document</button>
-      </form>
-    </div>
-
-    <!-- Step 2: Review & confirm extracted text -->
-    <div id="confirmStep">
-      <div id="ocrErrorBox" class="ocr-error-box" style="display:none"></div>
-      <p class="section-label">Extracted Fields — review and edit if needed</p>
-      <div class="fields-grid">
-        <label class="field">
-          <span>Expiration Date</span>
-          <input id="expirationDateInput" type="text" placeholder="YYYY-MM-DD or Not Visible" />
-        </label>
-        <label class="field">
-          <span>Expiration Date (Raw)</span>
-          <input id="expirationDateRawInput" type="text" placeholder="Original date text" />
-        </label>
-        <label class="field">
-          <span>Lot Number</span>
-          <input id="lotNumberInput" type="text" placeholder="Lot number" />
-        </label>
-        <label class="field">
-          <span>Serial Number</span>
-          <input id="serialNumberInput" type="text" placeholder="Serial number" />
-        </label>
-        <label class="field">
-          <span>Model Number</span>
-          <input id="modelNumberInput" type="text" placeholder="Model number" />
-        </label>
-        <label class="field">
-          <span>Manufacturer</span>
-          <input id="manufacturerInput" type="text" placeholder="Manufacturer" />
-        </label>
+    <div id="forkStep">
+      <p class="section-label">Choose Intake Path</p>
+      <div class="choice-grid">
+        <button id="chooseLabelFlow" type="button" class="choice-btn">
+          <strong>Scan Label</strong>
+          <span>Single photo label extraction and manual review.</span>
+        </button>
+        <button id="chooseMixedFlow" type="button" class="choice-btn">
+          <strong>Miscellaneous / Mixed Pallet</strong>
+          <span>Capture up to 10 photos and generate summary + item CSV.</span>
+        </button>
       </div>
-      <p class="section-label" style="margin-top:12px">All Extracted Information</p>
-      <textarea id="additionalInformationArea" placeholder="Any additional OCR text or notes."></textarea>
-      <button class="btn" id="confirmBtn">Send for Approval</button>
-      <button class="btn secondary" id="retryOcrBtn" style="display:none;margin-top:10px">Retry OCR</button>
-      <button class="btn secondary" id="reUploadBtn" style="margin-top:10px">Upload a Different Image</button>
     </div>
 
-    <!-- Step 3: Done -->
+    <div id="labelFlow">
+      <div id="uploadStep">
+        <form id="uploadForm">
+          <label class="upload-box" id="dropLabel" for="imageInput">
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+                d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>
+            </svg>
+            <span id="labelText">Tap to take a photo or choose a file</span>
+            <span class="hint">JPEG, PNG, WEBP · max 10 MB</span>
+            <input type="file" id="imageInput" name="image" accept="image/*" capture="environment" />
+          </label>
+          <div id="preview"><img id="previewImg" src="" alt="Preview" /></div>
+          <button type="submit" class="btn" id="uploadBtn" disabled>Upload Document</button>
+          <button type="button" class="btn secondary" id="backToForkFromLabelUpload">Back</button>
+        </form>
+      </div>
+
+      <div id="confirmStep">
+        <div id="ocrErrorBox" class="ocr-error-box" style="display:none"></div>
+        <p class="section-label">Donation Details</p>
+        <div class="fields-grid">
+          <label class="field">
+            <span>Company Name</span>
+            <input id="companyNameInput" type="text" placeholder="Company name" />
+          </label>
+          <label class="field">
+            <span>Quantity</span>
+            <input id="quantityInput" type="text" placeholder="Quantity (text)" />
+          </label>
+        </div>
+
+        <p class="section-label">Extracted Fields — review and edit if needed</p>
+        <div class="fields-grid">
+          <label class="field">
+            <span>Expiration Date</span>
+            <input id="expirationDateInput" type="text" placeholder="YYYY-MM-DD or Not Visible" />
+          </label>
+          <label class="field">
+            <span>Expiration Date (Raw)</span>
+            <input id="expirationDateRawInput" type="text" placeholder="Original date text" />
+          </label>
+          <label class="field">
+            <span>Lot Number</span>
+            <input id="lotNumberInput" type="text" placeholder="Lot number" />
+          </label>
+          <label class="field">
+            <span>Serial Number</span>
+            <input id="serialNumberInput" type="text" placeholder="Serial number" />
+          </label>
+          <label class="field">
+            <span>Model Number</span>
+            <input id="modelNumberInput" type="text" placeholder="Model number" />
+          </label>
+          <label class="field">
+            <span>Manufacturer</span>
+            <input id="manufacturerInput" type="text" placeholder="Manufacturer" />
+          </label>
+        </div>
+        <p class="section-label" style="margin-top:12px">All Extracted Information</p>
+        <textarea id="additionalInformationArea" placeholder="Any additional OCR text or notes."></textarea>
+        <button class="btn" id="confirmBtn">Send for Approval</button>
+        <button class="btn secondary" id="retryOcrBtn" style="display:none;margin-top:10px">Retry OCR</button>
+        <button class="btn secondary" id="reUploadBtn" style="margin-top:10px">Upload a Different Image</button>
+      </div>
+    </div>
+
+    <div id="mixedFlow">
+      <p class="section-label">Mixed Pallet Photos (up to 10)</p>
+      <label class="upload-box" for="mixedImageInput">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+            d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>
+        </svg>
+        <span id="mixedLabelText">Tap to add photo</span>
+        <span class="hint">JPEG, PNG, WEBP · max 10 MB each</span>
+        <input type="file" id="mixedImageInput" accept="image/*" capture="environment" />
+      </label>
+
+      <div id="mixedThumbGrid" class="thumb-grid"></div>
+      <button type="button" class="btn" id="analyzeMixedBtn" disabled>Analyze Mixed Pallet</button>
+      <button type="button" class="btn secondary" id="backToForkFromMixed">Back</button>
+    </div>
+
+    <div id="mixedResultStep">
+      <p class="section-label">Gemini Summary</p>
+      <textarea id="mixedSummaryArea" placeholder="Summary" style="min-height:120px"></textarea>
+
+      <p class="section-label" style="margin-top:12px">Identified Items</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Item Name</th>
+            <th>Item Quantity</th>
+            <th>Confidence Score</th>
+          </tr>
+        </thead>
+        <tbody id="mixedRowsBody"></tbody>
+      </table>
+
+      <button type="button" class="btn secondary" id="downloadCsvBtn">Download CSV</button>
+      <button type="button" class="btn" id="sendMixedBtn">Send for Approval</button>
+      <button type="button" class="btn secondary" id="backToMixedUpload">Back to Photos</button>
+    </div>
+
     <div id="doneStep">
       <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
           d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
       </svg>
       <p>Your document has been submitted successfully.</p>
+      <button type="button" class="btn secondary" id="startOverBtn">Start Over</button>
     </div>
 
     <p id="status"></p>
@@ -395,9 +513,45 @@ function intakePage(token) {
   <script>
     const TOKEN = ${JSON.stringify(token)};
     let submissionId = null;
+    let mixedFiles = [];
+    let mixedCsvText = '';
     const $ = id => document.getElementById(id);
 
-    // Step 1: file selection
+    $('chooseLabelFlow').addEventListener('click', () => {
+      showOnly('labelFlow');
+      $('uploadStep').style.display = '';
+      $('confirmStep').style.display = 'none';
+      setStatus('', '');
+    });
+
+    $('chooseMixedFlow').addEventListener('click', () => {
+      showOnly('mixedFlow');
+      setStatus('', '');
+    });
+
+    $('backToForkFromLabelUpload').addEventListener('click', () => {
+      resetLabelFlow();
+      showOnly('forkStep');
+    });
+
+    $('backToForkFromMixed').addEventListener('click', () => {
+      resetMixedFlow();
+      showOnly('forkStep');
+    });
+
+    $('backToMixedUpload').addEventListener('click', () => {
+      showOnly('mixedFlow');
+      setStatus('', '');
+    });
+
+    $('startOverBtn').addEventListener('click', () => {
+      resetLabelFlow();
+      resetMixedFlow();
+      showOnly('forkStep');
+      $('doneStep').style.display = 'none';
+      setStatus('', '');
+    });
+
     $('imageInput').addEventListener('change', () => {
       const file = $('imageInput').files[0];
       if (!file) return;
@@ -408,7 +562,6 @@ function intakePage(token) {
       $('uploadBtn').disabled = false;
     });
 
-    // Step 1: upload + OCR
     $('uploadForm').addEventListener('submit', async e => {
       e.preventDefault();
       if (!$('imageInput').files[0]) return;
@@ -419,7 +572,7 @@ function intakePage(token) {
       fd.append('image', $('imageInput').files[0]);
 
       try {
-        const res  = await fetch('/intake/' + TOKEN + '/upload', { method: 'POST', body: fd });
+        const res = await fetch('/intake/' + TOKEN + '/upload', { method: 'POST', body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? 'Upload failed');
         submissionId = data.submissionId;
@@ -430,19 +583,22 @@ function intakePage(token) {
       }
     });
 
-    // Step 2: confirm text
     $('confirmBtn').addEventListener('click', async () => {
       const confirmedFields = collectConfirmedFields();
+      const companyName = $('companyNameInput').value.trim();
+      const quantity = $('quantityInput').value.trim();
       setStatus('', '<span class="spinner"></span>Submitting\u2026');
       $('confirmBtn').disabled = true;
 
       try {
-        const res  = await fetch('/intake/' + TOKEN + '/confirm/' + submissionId, {
+        const res = await fetch('/intake/' + TOKEN + '/confirm/' + submissionId, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             confirmedText: confirmedFields.rawOcrText,
             confirmedFields,
+            companyName,
+            quantity,
           }),
         });
         const data = await res.json();
@@ -454,13 +610,12 @@ function intakePage(token) {
       }
     });
 
-    // Step 2: retry OCR
     $('retryOcrBtn').addEventListener('click', async () => {
       setStatus('', '<span class="spinner"></span>Retrying OCR\u2026');
       $('retryOcrBtn').disabled = true;
 
       try {
-        const res  = await fetch('/intake/' + TOKEN + '/retry-ocr/' + submissionId, { method: 'POST' });
+        const res = await fetch('/intake/' + TOKEN + '/retry-ocr/' + submissionId, { method: 'POST' });
         const data = await res.json();
         showConfirmStep(data);
       } catch (err) {
@@ -470,7 +625,6 @@ function intakePage(token) {
       }
     });
 
-    // Step 2: go back and re-upload
     $('reUploadBtn').addEventListener('click', () => {
       submissionId = null;
       $('imageInput').value = '';
@@ -484,6 +638,73 @@ function intakePage(token) {
       $('uploadStep').style.display = '';
       setStatus('', '');
     });
+
+    $('mixedImageInput').addEventListener('change', () => {
+      const file = $('mixedImageInput').files[0];
+      if (!file) return;
+      if (mixedFiles.length >= 10) {
+        setStatus('error', 'You can upload up to 10 photos.');
+        $('mixedImageInput').value = '';
+        return;
+      }
+      mixedFiles.push(file);
+      $('mixedImageInput').value = '';
+      renderMixedThumbs();
+      setStatus('', '');
+    });
+
+    $('analyzeMixedBtn').addEventListener('click', async () => {
+      if (!mixedFiles.length) return;
+      $('analyzeMixedBtn').disabled = true;
+      setStatus('', '<span class="spinner"></span>Analyzing mixed pallet\u2026');
+
+      const fd = new FormData();
+      for (const file of mixedFiles) {
+        fd.append('images', file);
+      }
+
+      try {
+        const res = await fetch('/intake/' + TOKEN + '/mixed-pallet', {
+          method: 'POST',
+          body: fd,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? 'Mixed pallet analysis failed');
+
+        mixedCsvText = typeof data.csvText === 'string' ? data.csvText : '';
+        renderMixedResults(data.summary, data.rows);
+        showOnly('mixedResultStep');
+        setStatus('', '');
+      } catch (err) {
+        setStatus('error', err.message);
+      } finally {
+        $('analyzeMixedBtn').disabled = mixedFiles.length === 0;
+      }
+    });
+
+    $('downloadCsvBtn').addEventListener('click', () => {
+      if (!mixedCsvText) return;
+      const blob = new Blob([mixedCsvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'mixed-pallet-items.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+
+    $('sendMixedBtn').addEventListener('click', () => {
+      showDoneStep();
+    });
+
+    function showOnly(stepId) {
+      const ids = ['forkStep', 'labelFlow', 'mixedFlow', 'mixedResultStep', 'doneStep'];
+      for (const id of ids) {
+        $(id).style.display = id === stepId ? 'block' : 'none';
+      }
+    }
 
     function showConfirmStep(payload) {
       const data = payload || {};
@@ -556,6 +777,8 @@ function intakePage(token) {
     }
 
     function resetConfirmFields() {
+      $('companyNameInput').value = '';
+      $('quantityInput').value = '';
       $('expirationDateInput').value = 'Not Visible';
       $('expirationDateRawInput').value = 'Not Visible';
       $('lotNumberInput').value = 'Not Visible';
@@ -573,9 +796,88 @@ function intakePage(token) {
       $('ocrErrorBox').textContent = 'OCR could not read this image: ' + msg + '. You can type the content manually or retry.';
     }
 
-    function showDoneStep() {
+    function renderMixedThumbs() {
+      const container = $('mixedThumbGrid');
+      container.innerHTML = '';
+
+      mixedFiles.forEach((file, index) => {
+        const div = document.createElement('div');
+        div.className = 'thumb';
+        const img = document.createElement('img');
+        img.src = URL.createObjectURL(file);
+        img.alt = 'Photo ' + (index + 1);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.textContent = 'Remove';
+        removeBtn.addEventListener('click', () => {
+          mixedFiles.splice(index, 1);
+          renderMixedThumbs();
+        });
+
+        div.appendChild(img);
+        div.appendChild(removeBtn);
+        container.appendChild(div);
+      });
+
+      $('mixedLabelText').textContent = mixedFiles.length
+        ? 'Add another photo (' + mixedFiles.length + '/10)'
+        : 'Tap to add photo';
+      $('analyzeMixedBtn').disabled = mixedFiles.length === 0;
+    }
+
+    function renderMixedResults(summary, rows) {
+      $('mixedSummaryArea').value = typeof summary === 'string' ? summary : '';
+      const body = $('mixedRowsBody');
+      body.innerHTML = '';
+
+      const safeRows = Array.isArray(rows) ? rows : [];
+      if (!safeRows.length) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td colspan="3">No medical goods identified.</td>';
+        body.appendChild(tr);
+        return;
+      }
+
+      for (const row of safeRows) {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td');
+        tdName.textContent = row.itemName ?? '';
+        const tdQty = document.createElement('td');
+        tdQty.textContent = row.itemQuantity ?? '';
+        const tdScore = document.createElement('td');
+        tdScore.textContent = String(row.confidenceScore ?? '');
+        tr.appendChild(tdName);
+        tr.appendChild(tdQty);
+        tr.appendChild(tdScore);
+        body.appendChild(tr);
+      }
+    }
+
+    function resetLabelFlow() {
+      submissionId = null;
+      $('imageInput').value = '';
+      $('previewImg').src = '';
+      $('preview').style.display = 'none';
+      $('labelText').textContent = 'Tap to take a photo or choose a file';
+      $('dropLabel').classList.remove('has-file');
+      $('uploadBtn').disabled = true;
+      resetConfirmFields();
       $('confirmStep').style.display = 'none';
-      $('doneStep').style.display = 'block';
+      $('uploadStep').style.display = '';
+    }
+
+    function resetMixedFlow() {
+      mixedFiles = [];
+      mixedCsvText = '';
+      $('mixedImageInput').value = '';
+      $('mixedSummaryArea').value = '';
+      $('mixedRowsBody').innerHTML = '';
+      renderMixedThumbs();
+    }
+
+    function showDoneStep() {
+      showOnly('doneStep');
       setStatus('success', '');
     }
 
@@ -584,6 +886,8 @@ function intakePage(token) {
       el.className = cls;
       el.innerHTML = html;
     }
+
+    renderMixedThumbs();
   </script>
 </body>
 </html>`;

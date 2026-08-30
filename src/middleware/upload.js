@@ -26,3 +26,9 @@ export const uploadMiddleware = multer({
   limits: { fileSize: MAX_FILE_SIZE_BYTES },
   fileFilter,
 }).single('image');
+
+export const uploadMultipleMiddleware = multer({
+  storage,
+  limits: { fileSize: MAX_FILE_SIZE_BYTES },
+  fileFilter,
+}).array('images', 10);
