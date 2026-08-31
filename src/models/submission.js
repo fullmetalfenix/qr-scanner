@@ -51,7 +51,3 @@ export function updateSubmissionStatus(id, status, extra = {}) {
 export function getSubmissionsByCompany(companyId) {
   return Array.from(submissions.values()).filter(s => s.companyId === companyId);
 }
-
-export function getAllSubmissions() {
-  return Array.from(submissions.values());
-}

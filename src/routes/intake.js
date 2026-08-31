@@ -15,11 +15,20 @@ const router = Router();
 
 // GET /intake/:token — serve the mobile intake page
 router.get('/:token', (req, res) => {
-  const { valid, reason } = validateToken(req.params.token);
+  const { valid, reason, record } = validateToken(req.params.token);
   if (!valid) {
     return res.status(401).send(invalidPage(reason));
   }
-  res.send(intakePage(req.params.token));
+  const company = getCompanyById(record.companyId);
+  const requestedFlow = typeof req.query?.flow === 'string' ? req.query.flow.toLowerCase() : '';
+  const initialFlow = requestedFlow === 'label' || requestedFlow === 'mixed'
+    ? requestedFlow
+    : 'fork';
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
+  res.set('Surrogate-Control', 'no-store');
+  res.send(intakePage(req.params.token, company?.name ?? 'Unknown', initialFlow));
 });
 
 // POST /intake/:token/upload — store image, run OCR, return extracted text
@@ -63,6 +72,7 @@ router.post('/:token/upload', (req, res) => {
     res.status(201).json({
       submissionId: submission.id,
       companyName: company?.name ?? 'Unknown',
+      imageUrl: toPublicUploadPath(req.file.path),
       ocrText,
       extractedFields,
       ocrError,  // null on success
@@ -72,7 +82,7 @@ router.post('/:token/upload', (req, res) => {
 
 // POST /intake/:token/confirm/:submissionId — save confirmed text, advance status
 router.post('/:token/confirm/:submissionId', (req, res) => {
-  const { valid, reason } = validateToken(req.params.token);
+  const { valid, reason, record } = validateToken(req.params.token);
   if (!valid) return res.status(401).json({ error: 'Invalid or expired token', reason });
 
   const submission = getSubmissionById(req.params.submissionId);
@@ -83,11 +93,16 @@ router.post('/:token/confirm/:submissionId', (req, res) => {
     ? req.body.confirmedText.trim()
     : '';
   const confirmedFields = sanitizeConfirmedFields(req.body?.confirmedFields, confirmedText || submission.ocrText);
-  const companyName = typeof req.body?.companyName === 'string' ? req.body.companyName.trim() : '';
+  const company = getCompanyById(record.companyId);
+  const companyName = company?.name ?? 'Unknown';
   const quantity = typeof req.body?.quantity === 'string' ? req.body.quantity.trim() : '';
+  const additionalNotes = typeof req.body?.additionalNotes === 'string' ? req.body.additionalNotes.trim() : '';
 
   if (!confirmedText && !req.body?.confirmedFields) {
     return res.status(400).json({ error: 'Provide confirmed fields to confirm the OCR result' });
+  }
+  if (!quantity) {
+    return res.status(400).json({ error: 'Quantity is required' });
   }
 
   const updated = updateSubmissionStatus(submission.id, SubmissionStatus.SENT_TO_SUPERVISOR, {
@@ -97,6 +112,7 @@ router.post('/:token/confirm/:submissionId', (req, res) => {
     confirmedFields,
     companyName: companyName || null,
     quantity: quantity || null,
+    additionalNotes: additionalNotes || null,
   });
 
   res.json({
@@ -147,10 +163,20 @@ router.post('/:token/retry-ocr/:submissionId', async (req, res) => {
     const ocrText = extraction.rawText ?? '';
     const extractedFields = normalizeExtractedFields(extraction.extractedFields, ocrText);
     updateSubmissionStatus(submission.id, SubmissionStatus.OCR_PROCESSED, { ocrText, extractedFields });
-    res.json({ submissionId: submission.id, ocrText, extractedFields, ocrError: null });
+    const company = getCompanyById(submission.companyId);
+    res.json({
+      submissionId: submission.id,
+      companyName: company?.name ?? 'Unknown',
+      imageUrl: toPublicUploadPath(submission.imagePath),
+      ocrText,
+      extractedFields,
+      ocrError: null,
+    });
   } catch (e) {
     res.status(502).json({
       submissionId: submission.id,
+      companyName: getCompanyById(submission.companyId)?.name ?? 'Unknown',
+      imageUrl: toPublicUploadPath(submission.imagePath),
       ocrText: '',
       extractedFields: emptyExtractedFields(),
       ocrError: e.message,
@@ -252,11 +278,17 @@ function toIso(year, month, day) {
   return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
+function toPublicUploadPath(filePath) {
+  if (!filePath || typeof filePath !== 'string') return null;
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\.?\/?/, '');
+  return `/${normalized}`;
+}
+
 // ---------------------------------------------------------------------------
 // HTML helpers
 // ---------------------------------------------------------------------------
 
-function intakePage(token) {
+function intakePage(token, companyName, initialFlow = 'fork') {
   return /* html */ `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -281,9 +313,11 @@ function intakePage(token) {
     }
     .choice-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
     .choice-btn {
+      display: block;
       width: 100%; text-align: left;
       border: 1px solid #e5e7eb; border-radius: 10px;
       background: #fff; padding: 14px; cursor: pointer;
+      color: inherit; text-decoration: none;
     }
     .choice-btn strong { display: block; font-size: 1rem; color: #111827; margin-bottom: 4px; }
     .choice-btn span { color: #4b5563; font-size: 0.9rem; }
@@ -323,6 +357,10 @@ function intakePage(token) {
     .field input:focus {
       outline: none; border-color: #2563eb;
     }
+    .field input[readonly] {
+      background: #f3f4f6;
+      color: #6b7280;
+    }
     textarea {
       width: 100%; min-height: 140px; padding: 12px;
       border: 1px solid #ddd; border-radius: 8px;
@@ -338,6 +376,20 @@ function intakePage(token) {
       margin-top: 14px;
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
     }
+    .persisted-preview {
+      margin-bottom: 16px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #fff;
+    }
+    .persisted-preview img {
+      width: 100%;
+      max-height: 260px;
+      object-fit: contain;
+      display: block;
+      background: #f9fafb;
+    }
     .thumb {
       border: 1px solid #ddd; border-radius: 8px; padding: 6px;
       background: #fff;
@@ -350,6 +402,23 @@ function intakePage(token) {
     table { width: 100%; border-collapse: collapse; margin-top: 10px; }
     th, td { border: 1px solid #e5e7eb; padding: 8px; font-size: 0.85rem; text-align: left; }
     th { background: #f9fafb; }
+    .table-input {
+      width: 100%;
+      padding: 8px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      font-size: 0.85rem;
+    }
+    .table-btn {
+      width: auto;
+      margin-top: 0;
+      padding: 8px 10px;
+      border: 1px solid #e5e7eb;
+      background: #fff;
+      border-radius: 6px;
+      color: #374151;
+      cursor: pointer;
+    }
     .btn {
       display: block; width: 100%; margin-top: 16px; padding: 14px;
       background: #2563eb; color: #fff; border: none; border-radius: 8px;
@@ -382,14 +451,14 @@ function intakePage(token) {
     <div id="forkStep">
       <p class="section-label">Choose Intake Path</p>
       <div class="choice-grid">
-        <button id="chooseLabelFlow" type="button" class="choice-btn">
+        <a id="chooseLabelFlow" class="choice-btn" href="/intake/${token}?flow=label">
           <strong>Scan Label</strong>
           <span>Single photo label extraction and manual review.</span>
-        </button>
-        <button id="chooseMixedFlow" type="button" class="choice-btn">
+        </a>
+        <a id="chooseMixedFlow" class="choice-btn" href="/intake/${token}?flow=mixed">
           <strong>Miscellaneous / Mixed Pallet</strong>
           <span>Capture up to 10 photos and generate summary + item CSV.</span>
-        </button>
+        </a>
       </div>
     </div>
 
@@ -413,15 +482,18 @@ function intakePage(token) {
 
       <div id="confirmStep">
         <div id="ocrErrorBox" class="ocr-error-box" style="display:none"></div>
+        <div id="confirmPreview" class="persisted-preview" style="display:none">
+          <img id="confirmPreviewImg" src="" alt="Uploaded document preview" />
+        </div>
         <p class="section-label">Donation Details</p>
         <div class="fields-grid">
           <label class="field">
             <span>Company Name</span>
-            <input id="companyNameInput" type="text" placeholder="Company name" />
+            <input id="companyNameInput" type="text" placeholder="Company name" readonly />
           </label>
           <label class="field">
             <span>Quantity</span>
-            <input id="quantityInput" type="text" placeholder="Quantity (text)" />
+            <input id="quantityInput" type="text" placeholder="Quantity" required />
           </label>
         </div>
 
@@ -454,6 +526,8 @@ function intakePage(token) {
         </div>
         <p class="section-label" style="margin-top:12px">All Extracted Information</p>
         <textarea id="additionalInformationArea" placeholder="Any additional OCR text or notes."></textarea>
+        <p class="section-label" style="margin-top:12px">Additional Notes</p>
+        <textarea id="additionalNotesArea" placeholder="Any extra notes for staff or supervisor."></textarea>
         <button class="btn" id="confirmBtn">Send for Approval</button>
         <button class="btn secondary" id="retryOcrBtn" style="display:none;margin-top:10px">Retry OCR</button>
         <button class="btn secondary" id="reUploadBtn" style="margin-top:10px">Upload a Different Image</button>
@@ -478,7 +552,8 @@ function intakePage(token) {
     </div>
 
     <div id="mixedResultStep">
-      <p class="section-label">Gemini Summary</p>
+      <p class="section-label">Summary</p>
+      <div id="mixedResultThumbGrid" class="thumb-grid"></div>
       <textarea id="mixedSummaryArea" placeholder="Summary" style="min-height:120px"></textarea>
 
       <p class="section-label" style="margin-top:12px">Identified Items</p>
@@ -488,11 +563,13 @@ function intakePage(token) {
             <th>Item Name</th>
             <th>Item Quantity</th>
             <th>Confidence Score</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody id="mixedRowsBody"></tbody>
       </table>
 
+      <button type="button" class="btn secondary" id="addMixedRowBtn">Add Row</button>
       <button type="button" class="btn secondary" id="downloadCsvBtn">Download CSV</button>
       <button type="button" class="btn" id="sendMixedBtn">Send for Approval</button>
       <button type="button" class="btn secondary" id="backToMixedUpload">Back to Photos</button>
@@ -512,42 +589,90 @@ function intakePage(token) {
 
   <script>
     const TOKEN = ${JSON.stringify(token)};
+    const COMPANY_NAME = ${JSON.stringify(companyName)};
+    const INITIAL_FLOW = ${JSON.stringify(initialFlow)};
     let submissionId = null;
+    let currentLabelImageUrl = '';
     let mixedFiles = [];
     let mixedCsvText = '';
     const $ = id => document.getElementById(id);
 
-    $('chooseLabelFlow').addEventListener('click', () => {
-      showOnly('labelFlow');
+    function setStepVisibility(activeId) {
+      const ids = ['forkStep', 'labelFlow', 'mixedFlow', 'mixedResultStep', 'doneStep'];
+      for (const id of ids) {
+        const el = $(id);
+        if (el) el.style.display = id === activeId ? 'block' : 'none';
+      }
+    }
+
+    function openForkStep() {
+      setStepVisibility('forkStep');
+      setStatus('', '');
+    }
+
+    function openLabelFlow() {
+      setStepVisibility('labelFlow');
       $('uploadStep').style.display = '';
       $('confirmStep').style.display = 'none';
       setStatus('', '');
-    });
+    }
 
-    $('chooseMixedFlow').addEventListener('click', () => {
-      showOnly('mixedFlow');
+    function openMixedFlow() {
+      setStepVisibility('mixedFlow');
       setStatus('', '');
+    }
+
+    function openMixedResultStep() {
+      setStepVisibility('mixedResultStep');
+      setStatus('', '');
+    }
+
+    function openDoneStep() {
+      setStepVisibility('doneStep');
+      setStatus('success', '');
+    }
+
+    window.openLabelFlow = openLabelFlow;
+    window.openMixedFlow = openMixedFlow;
+
+    function bindClick(id, handler) {
+      const element = $(id);
+      if (!element) return;
+      element.onclick = handler;
+    }
+
+    bindClick('chooseLabelFlow', openLabelFlow);
+    bindClick('chooseMixedFlow', openMixedFlow);
+
+    document.addEventListener('click', event => {
+      const choiceButton = event.target.closest('.choice-btn');
+      if (!choiceButton) return;
+
+      if (choiceButton.id === 'chooseLabelFlow') {
+        openLabelFlow();
+      } else if (choiceButton.id === 'chooseMixedFlow') {
+        openMixedFlow();
+      }
     });
 
     $('backToForkFromLabelUpload').addEventListener('click', () => {
       resetLabelFlow();
-      showOnly('forkStep');
+      openForkStep();
     });
 
     $('backToForkFromMixed').addEventListener('click', () => {
       resetMixedFlow();
-      showOnly('forkStep');
+      openForkStep();
     });
 
     $('backToMixedUpload').addEventListener('click', () => {
-      showOnly('mixedFlow');
-      setStatus('', '');
+      openMixedFlow();
     });
 
     $('startOverBtn').addEventListener('click', () => {
       resetLabelFlow();
       resetMixedFlow();
-      showOnly('forkStep');
+      openForkStep();
       $('doneStep').style.display = 'none';
       setStatus('', '');
     });
@@ -587,6 +712,7 @@ function intakePage(token) {
       const confirmedFields = collectConfirmedFields();
       const companyName = $('companyNameInput').value.trim();
       const quantity = $('quantityInput').value.trim();
+      const additionalNotes = $('additionalNotesArea').value.trim();
       setStatus('', '<span class="spinner"></span>Submitting\u2026');
       $('confirmBtn').disabled = true;
 
@@ -599,11 +725,12 @@ function intakePage(token) {
             confirmedFields,
             companyName,
             quantity,
+            additionalNotes,
           }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? 'Confirmation failed');
-        showDoneStep();
+        openDoneStep();
       } catch (err) {
         setStatus('error', err.message);
         $('confirmBtn').disabled = false;
@@ -673,8 +800,7 @@ function intakePage(token) {
 
         mixedCsvText = typeof data.csvText === 'string' ? data.csvText : '';
         renderMixedResults(data.summary, data.rows);
-        showOnly('mixedResultStep');
-        setStatus('', '');
+        openMixedResultStep();
       } catch (err) {
         setStatus('error', err.message);
       } finally {
@@ -683,6 +809,7 @@ function intakePage(token) {
     });
 
     $('downloadCsvBtn').addEventListener('click', () => {
+      mixedCsvText = buildMixedCsvFromTable();
       if (!mixedCsvText) return;
       const blob = new Blob([mixedCsvText], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
@@ -696,24 +823,37 @@ function intakePage(token) {
     });
 
     $('sendMixedBtn').addEventListener('click', () => {
-      showDoneStep();
+      mixedCsvText = buildMixedCsvFromTable();
+      openDoneStep();
     });
 
-    function showOnly(stepId) {
-      const ids = ['forkStep', 'labelFlow', 'mixedFlow', 'mixedResultStep', 'doneStep'];
-      for (const id of ids) {
-        $(id).style.display = id === stepId ? 'block' : 'none';
+    $('addMixedRowBtn').addEventListener('click', () => {
+      const body = $('mixedRowsBody');
+      const emptyState = body.querySelector('td[colspan="4"]');
+      if (emptyState) {
+        body.innerHTML = '';
       }
-    }
+      body.appendChild(createMixedRow({ itemName: '', itemQuantity: '', confidenceScore: '' }));
+    });
 
     function showConfirmStep(payload) {
       const data = payload || {};
       const ocrText = typeof data.ocrText === 'string' ? data.ocrText : '';
       const fields = normalizeClientFields(data.extractedFields, ocrText);
       const ocrError = data.ocrError;
+      currentLabelImageUrl = typeof data.imageUrl === 'string' ? data.imageUrl : currentLabelImageUrl;
 
       $('uploadStep').style.display = 'none';
       $('confirmStep').style.display = 'block';
+      $('companyNameInput').value = COMPANY_NAME;
+
+      if (currentLabelImageUrl) {
+        $('confirmPreviewImg').src = currentLabelImageUrl;
+        $('confirmPreview').style.display = 'block';
+      } else {
+        $('confirmPreviewImg').src = '';
+        $('confirmPreview').style.display = 'none';
+      }
 
       setFieldValue('expirationDateInput', fields.expirationDate);
       setFieldValue('expirationDateRawInput', fields.expirationDateRaw);
@@ -777,7 +917,7 @@ function intakePage(token) {
     }
 
     function resetConfirmFields() {
-      $('companyNameInput').value = '';
+      $('companyNameInput').value = COMPANY_NAME;
       $('quantityInput').value = '';
       $('expirationDateInput').value = 'Not Visible';
       $('expirationDateRawInput').value = 'Not Visible';
@@ -786,6 +926,9 @@ function intakePage(token) {
       $('modelNumberInput').value = 'Not Visible';
       $('manufacturerInput').value = 'Not Visible';
       $('additionalInformationArea').value = 'Not Visible';
+      $('additionalNotesArea').value = '';
+      $('confirmPreviewImg').src = '';
+      $('confirmPreview').style.display = 'none';
       $('ocrErrorBox').style.display = 'none';
       $('retryOcrBtn').style.display = 'none';
       $('confirmBtn').disabled = false;
@@ -828,34 +971,111 @@ function intakePage(token) {
 
     function renderMixedResults(summary, rows) {
       $('mixedSummaryArea').value = typeof summary === 'string' ? summary : '';
+      renderMixedResultThumbs();
       const body = $('mixedRowsBody');
       body.innerHTML = '';
 
       const safeRows = Array.isArray(rows) ? rows : [];
       if (!safeRows.length) {
         const tr = document.createElement('tr');
-        tr.innerHTML = '<td colspan="3">No medical goods identified.</td>';
+        tr.innerHTML = '<td colspan="4">No medical goods identified.</td>';
         body.appendChild(tr);
         return;
       }
 
       for (const row of safeRows) {
-        const tr = document.createElement('tr');
-        const tdName = document.createElement('td');
-        tdName.textContent = row.itemName ?? '';
-        const tdQty = document.createElement('td');
-        tdQty.textContent = row.itemQuantity ?? '';
-        const tdScore = document.createElement('td');
-        tdScore.textContent = String(row.confidenceScore ?? '');
-        tr.appendChild(tdName);
-        tr.appendChild(tdQty);
-        tr.appendChild(tdScore);
-        body.appendChild(tr);
+        body.appendChild(createMixedRow({
+          itemName: row.itemName ?? '',
+          itemQuantity: row.itemQuantity ?? '',
+          confidenceScore: row.confidenceScore ?? '',
+        }));
       }
+    }
+
+    function createMixedRow(row = {}) {
+      const tr = document.createElement('tr');
+
+      const tdName = document.createElement('td');
+      const nameInput = document.createElement('input');
+      nameInput.className = 'table-input';
+      nameInput.type = 'text';
+      nameInput.value = row.itemName ?? '';
+      tdName.appendChild(nameInput);
+
+      const tdQty = document.createElement('td');
+      const qtyInput = document.createElement('input');
+      qtyInput.className = 'table-input';
+      qtyInput.type = 'text';
+      qtyInput.value = row.itemQuantity ?? '';
+      tdQty.appendChild(qtyInput);
+
+      const tdScore = document.createElement('td');
+      const scoreInput = document.createElement('input');
+      scoreInput.className = 'table-input';
+      scoreInput.type = 'text';
+      scoreInput.value = row.confidenceScore ?? '';
+      tdScore.appendChild(scoreInput);
+
+      const tdActions = document.createElement('td');
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'table-btn';
+      removeBtn.textContent = 'Remove';
+      removeBtn.addEventListener('click', () => {
+        tr.remove();
+      });
+      tdActions.appendChild(removeBtn);
+
+      tr.appendChild(tdName);
+      tr.appendChild(tdQty);
+      tr.appendChild(tdScore);
+      tr.appendChild(tdActions);
+      return tr;
+    }
+
+    function renderMixedResultThumbs() {
+      const container = $('mixedResultThumbGrid');
+      container.innerHTML = '';
+
+      mixedFiles.forEach((file, index) => {
+        const div = document.createElement('div');
+        div.className = 'thumb';
+        const img = document.createElement('img');
+        img.src = URL.createObjectURL(file);
+        img.alt = 'Photo ' + (index + 1);
+        div.appendChild(img);
+        container.appendChild(div);
+      });
+    }
+
+    function buildMixedCsvFromTable() {
+      const rows = Array.from($('mixedRowsBody').querySelectorAll('tr'));
+      const csvRows = rows
+        .map(tr => {
+          const inputs = tr.querySelectorAll('input');
+          if (inputs.length < 3) return null;
+          const itemName = inputs[0].value.trim();
+          const itemQuantity = inputs[1].value.trim();
+          const confidenceScore = inputs[2].value.trim();
+          if (!itemName && !itemQuantity && !confidenceScore) return null;
+          return [csvEscapeClient(itemName), csvEscapeClient(itemQuantity), csvEscapeClient(confidenceScore)].join(',');
+        })
+        .filter(Boolean);
+
+      return ['item name,item quantity,confidence score', ...csvRows].join('\\r\\n');
+    }
+
+    function csvEscapeClient(value) {
+      const str = String(value ?? '');
+      if (str.includes(',') || str.includes('"') || str.includes('\\n')) {
+        return '"' + str.replace(/"/g, '""') + '"';
+      }
+      return str;
     }
 
     function resetLabelFlow() {
       submissionId = null;
+      currentLabelImageUrl = '';
       $('imageInput').value = '';
       $('previewImg').src = '';
       $('preview').style.display = 'none';
@@ -873,12 +1093,12 @@ function intakePage(token) {
       $('mixedImageInput').value = '';
       $('mixedSummaryArea').value = '';
       $('mixedRowsBody').innerHTML = '';
+      $('mixedResultThumbGrid').innerHTML = '';
       renderMixedThumbs();
     }
 
     function showDoneStep() {
-      showOnly('doneStep');
-      setStatus('success', '');
+      openDoneStep();
     }
 
     function setStatus(cls, html) {
@@ -887,6 +1107,13 @@ function intakePage(token) {
       el.innerHTML = html;
     }
 
+    if (INITIAL_FLOW === 'label') {
+      openLabelFlow();
+    } else if (INITIAL_FLOW === 'mixed') {
+      openMixedFlow();
+    } else {
+      openForkStep();
+    }
     renderMixedThumbs();
   </script>
 </body>
