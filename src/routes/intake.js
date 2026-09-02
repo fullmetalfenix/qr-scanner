@@ -4,6 +4,8 @@ import { createSubmission, updateSubmissionStatus, getSubmissionById, Submission
 import { getCompanyById } from '../models/company.js';
 import { uploadMiddleware, uploadMultipleMiddleware } from '../middleware/upload.js';
 import { extractTextFromImage, analyzeMixedPallet } from '../services/ocr.js';
+import { syncIntakeToMicrosoftGraph } from '../services/microsoftGraph.js';
+import { config } from '../config.js';
 import { mkdirSync } from 'fs';
 
 const NOT_VISIBLE = 'Not Visible';
@@ -81,7 +83,7 @@ router.post('/:token/upload', (req, res) => {
 });
 
 // POST /intake/:token/confirm/:submissionId — save confirmed text, advance status
-router.post('/:token/confirm/:submissionId', (req, res) => {
+router.post('/:token/confirm/:submissionId', async (req, res) => {
   const { valid, reason, record } = validateToken(req.params.token);
   if (!valid) return res.status(401).json({ error: 'Invalid or expired token', reason });
 
@@ -115,12 +117,107 @@ router.post('/:token/confirm/:submissionId', (req, res) => {
     additionalNotes: additionalNotes || null,
   });
 
+  try {
+    const fields = buildUniformIntakeFields({
+      company,
+      status: updated.status,
+      confirmedFields,
+      quantity,
+      additionalNotes,
+    });
+
+    await syncIntakeToMicrosoftGraph({
+      fields,
+      photoAttachments: submission.imagePath
+        ? [{
+            diskPath: submission.imagePath,
+            fileName: `uniform-${updated.id}${fileExtension(submission.imagePath)}`,
+          }]
+        : [],
+    });
+  } catch (error) {
+    return res.status(502).json({ error: error?.message ?? 'SharePoint sync failed' });
+  }
+
   res.json({
     submissionId: updated.id,
     status: updated.status,
     confirmedFields: updated.confirmedFields,
     sent: true,
     message: 'Sent for confirmation',
+  });
+});
+
+// POST /intake/:token/mixed-submit — send final mixed intake payload to SharePoint list
+router.post('/:token/mixed-submit', (req, res) => {
+  const { valid, reason, record } = validateToken(req.params.token);
+  if (!valid) return res.status(401).json({ error: 'Invalid or expired token', reason });
+
+  uploadMultipleMiddleware(req, res, async (err) => {
+    if (err) {
+      const status = err.message?.includes('Unsupported') ? 415 : 400;
+      return res.status(status).json({ error: err.message });
+    }
+
+    const company = getCompanyById(record.companyId);
+    const companyName = company?.name ?? 'Unknown';
+    const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+    const additionalNotes = typeof req.body?.additionalNotes === 'string' ? req.body.additionalNotes.trim() : '';
+    const quantity = typeof req.body?.quantity === 'string' ? req.body.quantity.trim() : '';
+    const csvText = typeof req.body?.csvText === 'string' ? req.body.csvText : '';
+    const rows = parseMixedRows(req.body?.rowsJson);
+    const sourceImageLinks = Array.isArray(req.files)
+      ? req.files.map(file => toPublicUploadPath(file.path)).filter(Boolean).join('\n')
+      : '';
+
+    if (!summary) {
+      return res.status(400).json({ error: 'Summary is required' });
+    }
+    if (!rows.length) {
+      return res.status(400).json({ error: 'At least one mixed item row is required' });
+    }
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({ error: 'At least one image is required' });
+    }
+
+    try {
+      const fields = buildMixedIntakeFields({
+        company,
+        companyName,
+        status: SubmissionStatus.SENT_TO_SUPERVISOR,
+        summary,
+        rows,
+        quantity,
+        additionalNotes,
+        csvText,
+        sourceImageLinks,
+        photoCount: req.files.length,
+      });
+
+      const submissionId = `mixed-${Date.now()}`;
+      const syncResult = await syncIntakeToMicrosoftGraph({
+        fields,
+        photoAttachments: req.files.map((file, index) => ({
+          diskPath: file.path,
+          fileName: `mixed-${submissionId}-${index + 1}${fileExtension(file.originalname || file.path)}`,
+          contentType: file.mimetype,
+        })),
+        csvAttachment: csvText
+          ? {
+              fileName: `mixed-${submissionId}.csv`,
+              content: csvText,
+            }
+          : null,
+      });
+
+      res.json({
+        sent: true,
+        status: SubmissionStatus.SENT_TO_SUPERVISOR,
+        listItemId: syncResult.listItemId,
+      });
+    } catch (error) {
+      res.status(502).json({ error: error?.message ?? 'SharePoint sync failed' });
+    }
   });
 });
 
@@ -282,6 +379,120 @@ function toPublicUploadPath(filePath) {
   if (!filePath || typeof filePath !== 'string') return null;
   const normalized = filePath.replace(/\\/g, '/').replace(/^\.?\/?/, '');
   return `/${normalized}`;
+}
+
+function fileExtension(fileName) {
+  const match = String(fileName ?? '').toLowerCase().match(/\.[a-z0-9]+$/i);
+  return match?.[0] ?? '.jpg';
+}
+
+function toEmptyIfNotVisible(value) {
+  return value === NOT_VISIBLE ? '' : (value ?? '');
+}
+
+function firstMeaningfulUniformItem(fields) {
+  const candidates = [
+    fields.modelNumber,
+    fields.manufacturer,
+    fields.lotNumber,
+    fields.serialNumber,
+  ];
+  for (const candidate of candidates) {
+    if (candidate && candidate !== NOT_VISIBLE) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+function buildIntakeTitle(typeOfDonation, companyName) {
+  const now = new Date();
+  const datePart = now.toISOString().replace('T', ' ').slice(0, 16);
+  return `${typeOfDonation} ${datePart} ${companyName}`.trim();
+}
+
+function toSharePointDateOnly(value) {
+  if (typeof value !== 'string') return '';
+  const normalized = value.trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(normalized) ? normalized : '';
+}
+
+function buildUniformIntakeFields({ company, status, confirmedFields, quantity, additionalNotes }) {
+  const fields = {
+    [config.microsoftGraphIntakesFieldTitle]: buildIntakeTitle('uniform', company?.name ?? 'Unknown'),
+    [config.microsoftGraphIntakesFieldTypeOfDonation]: 'uniform',
+    [config.microsoftGraphIntakesFieldCompanyName]: company?.name ?? 'Unknown',
+    [config.microsoftGraphIntakesFieldCompanyId]: company?.id ?? '',
+    [config.microsoftGraphIntakesFieldIntakeStatus]: status,
+    [config.microsoftGraphIntakesFieldSubmittedAt]: new Date().toISOString(),
+    [config.microsoftGraphIntakesFieldIntakeSummary]: toEmptyIfNotVisible(confirmedFields.additionalInformation),
+    [config.microsoftGraphIntakesFieldUniformItemName]: firstMeaningfulUniformItem(confirmedFields),
+    [config.microsoftGraphIntakesFieldQuantity]: quantity,
+    [config.microsoftGraphIntakesFieldExpirationDate]: toSharePointDateOnly(confirmedFields.expirationDate),
+    [config.microsoftGraphIntakesFieldExpirationDateRaw]: toEmptyIfNotVisible(confirmedFields.expirationDateRaw),
+    [config.microsoftGraphIntakesFieldLotNumber]: toEmptyIfNotVisible(confirmedFields.lotNumber),
+    [config.microsoftGraphIntakesFieldSerialNumber]: toEmptyIfNotVisible(confirmedFields.serialNumber),
+    [config.microsoftGraphIntakesFieldModelNumber]: toEmptyIfNotVisible(confirmedFields.modelNumber),
+    [config.microsoftGraphIntakesFieldManufacturer]: toEmptyIfNotVisible(confirmedFields.manufacturer),
+    [config.microsoftGraphIntakesFieldAdditionalInformation]: toEmptyIfNotVisible(confirmedFields.additionalInformation),
+    [config.microsoftGraphIntakesFieldAdditionalNotes]: additionalNotes,
+    [config.microsoftGraphIntakesFieldRawOcrText]: toEmptyIfNotVisible(confirmedFields.rawOcrText),
+  };
+
+  return removeEmptyFields(fields);
+}
+
+function parseMixedRows(rowsJson) {
+  if (!rowsJson || typeof rowsJson !== 'string') return [];
+
+  try {
+    const parsed = JSON.parse(rowsJson);
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed
+      .map(row => ({
+        itemName: typeof row?.itemName === 'string' ? row.itemName.trim() : '',
+        itemQuantity: typeof row?.itemQuantity === 'string' ? row.itemQuantity.trim() : '',
+        confidenceScore: typeof row?.confidenceScore === 'string'
+          ? row.confidenceScore.trim()
+          : String(row?.confidenceScore ?? '').trim(),
+      }))
+      .filter(row => row.itemName || row.itemQuantity || row.confidenceScore);
+  } catch {
+    return [];
+  }
+}
+
+function buildMixedIntakeFields({ company, companyName, status, summary, rows, quantity, additionalNotes, csvText, sourceImageLinks, photoCount }) {
+  const fields = {
+    [config.microsoftGraphIntakesFieldTitle]: buildIntakeTitle('miscellaneous', companyName),
+    [config.microsoftGraphIntakesFieldTypeOfDonation]: 'miscellaneous',
+    [config.microsoftGraphIntakesFieldCompanyName]: companyName,
+    [config.microsoftGraphIntakesFieldCompanyId]: company?.id ?? '',
+    [config.microsoftGraphIntakesFieldIntakeStatus]: status,
+    [config.microsoftGraphIntakesFieldSubmittedAt]: new Date().toISOString(),
+    [config.microsoftGraphIntakesFieldIntakeSummary]: summary,
+    [config.microsoftGraphIntakesFieldQuantity]: quantity,
+    [config.microsoftGraphIntakesFieldAdditionalInformation]: summary,
+    [config.microsoftGraphIntakesFieldAdditionalNotes]: additionalNotes,
+    [config.microsoftGraphIntakesFieldRawOcrText]: summary,
+    [config.microsoftGraphIntakesFieldMixedItemsJson]: JSON.stringify(rows),
+    [config.microsoftGraphIntakesFieldMixedImageCount]: photoCount,
+    [config.microsoftGraphIntakesFieldSourceImageLinks]: sourceImageLinks,
+  };
+
+  return removeEmptyFields(fields);
+}
+
+function removeEmptyFields(value) {
+  const result = {};
+  for (const [key, fieldValue] of Object.entries(value || {})) {
+    if (!key) continue;
+    if (fieldValue === null || fieldValue === undefined) continue;
+    if (typeof fieldValue === 'string' && !fieldValue.trim()) continue;
+    result[key] = fieldValue;
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -552,7 +763,15 @@ function intakePage(token, companyName, initialFlow = 'fork') {
     </div>
 
     <div id="mixedResultStep">
-      <p class="section-label">Summary</p>
+      <p class="section-label">Details</p>
+      <div class="fields-grid" style="margin-bottom:0">
+        <label class="field" style="grid-column:1 / -1;">
+          <span>Company Name</span>
+          <input id="mixedCompanyNameInput" type="text" placeholder="Company name" readonly />
+        </label>
+      </div>
+
+      <p class="section-label" style="margin-top:14px">Summary</p>
       <div id="mixedResultThumbGrid" class="thumb-grid"></div>
       <textarea id="mixedSummaryArea" placeholder="Summary" style="min-height:120px"></textarea>
 
@@ -571,6 +790,10 @@ function intakePage(token, companyName, initialFlow = 'fork') {
 
       <button type="button" class="btn secondary" id="addMixedRowBtn">Add Row</button>
       <button type="button" class="btn secondary" id="downloadCsvBtn">Download CSV</button>
+
+      <p class="section-label" style="margin-top:14px">Additional Notes</p>
+      <textarea id="mixedAdditionalNotesArea" placeholder="Any extra notes for staff or supervisor."></textarea>
+
       <button type="button" class="btn" id="sendMixedBtn">Send for Approval</button>
       <button type="button" class="btn secondary" id="backToMixedUpload">Back to Photos</button>
     </div>
@@ -624,6 +847,7 @@ function intakePage(token, companyName, initialFlow = 'fork') {
 
     function openMixedResultStep() {
       setStepVisibility('mixedResultStep');
+      $('mixedCompanyNameInput').value = COMPANY_NAME;
       setStatus('', '');
     }
 
@@ -822,9 +1046,51 @@ function intakePage(token, companyName, initialFlow = 'fork') {
       URL.revokeObjectURL(url);
     });
 
-    $('sendMixedBtn').addEventListener('click', () => {
+    $('sendMixedBtn').addEventListener('click', async () => {
+      const summary = $('mixedSummaryArea').value.trim();
+      const rows = collectMixedRowsFromTable();
       mixedCsvText = buildMixedCsvFromTable();
-      openDoneStep();
+
+      if (!summary) {
+        setStatus('error', 'Summary is required.');
+        return;
+      }
+      if (!rows.length) {
+        setStatus('error', 'Add at least one item row before sending.');
+        return;
+      }
+      if (!mixedFiles.length) {
+        setStatus('error', 'Add at least one photo before sending.');
+        return;
+      }
+
+      $('sendMixedBtn').disabled = true;
+      setStatus('', '<span class="spinner"></span>Submitting…');
+
+      const additionalNotes = $('mixedAdditionalNotesArea').value.trim();
+
+      const fd = new FormData();
+      for (const file of mixedFiles) {
+        fd.append('images', file);
+      }
+      fd.append('summary', summary);
+      fd.append('rowsJson', JSON.stringify(rows));
+      fd.append('csvText', mixedCsvText);
+      fd.append('additionalNotes', additionalNotes);
+
+      try {
+        const res = await fetch('/intake/' + TOKEN + '/mixed-submit', {
+          method: 'POST',
+          body: fd,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? 'Mixed submission failed');
+        openDoneStep();
+      } catch (err) {
+        setStatus('error', err.message);
+      } finally {
+        $('sendMixedBtn').disabled = false;
+      }
     });
 
     $('addMixedRowBtn').addEventListener('click', () => {
@@ -1065,6 +1331,21 @@ function intakePage(token, companyName, initialFlow = 'fork') {
       return ['item name,item quantity,confidence score', ...csvRows].join('\\r\\n');
     }
 
+    function collectMixedRowsFromTable() {
+      const rows = Array.from($('mixedRowsBody').querySelectorAll('tr'));
+      return rows
+        .map(tr => {
+          const inputs = tr.querySelectorAll('input');
+          if (inputs.length < 3) return null;
+          const itemName = inputs[0].value.trim();
+          const itemQuantity = inputs[1].value.trim();
+          const confidenceScore = inputs[2].value.trim();
+          if (!itemName && !itemQuantity && !confidenceScore) return null;
+          return { itemName, itemQuantity, confidenceScore };
+        })
+        .filter(Boolean);
+    }
+
     function csvEscapeClient(value) {
       const str = String(value ?? '');
       if (str.includes(',') || str.includes('"') || str.includes('\\n')) {
@@ -1092,6 +1373,8 @@ function intakePage(token, companyName, initialFlow = 'fork') {
       mixedCsvText = '';
       $('mixedImageInput').value = '';
       $('mixedSummaryArea').value = '';
+      $('mixedAdditionalNotesArea').value = '';
+      $('mixedCompanyNameInput').value = COMPANY_NAME;
       $('mixedRowsBody').innerHTML = '';
       $('mixedResultThumbGrid').innerHTML = '';
       renderMixedThumbs();

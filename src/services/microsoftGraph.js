@@ -13,6 +13,10 @@ export function isMicrosoftGraphConfigured() {
   return Boolean(config.microsoftGraphClientId && config.microsoftGraphListSiteId && config.microsoftGraphListId);
 }
 
+export function isMicrosoftGraphIntakesConfigured() {
+  return Boolean(config.microsoftGraphClientId && config.microsoftGraphIntakesListSiteId && config.microsoftGraphIntakesListId);
+}
+
 export function getMicrosoftGraphStatus() {
   const cache = readTokenCache();
   const connected = Boolean(cache?.refresh_token);
@@ -253,6 +257,120 @@ export async function syncCompanyToMicrosoftGraph({ company, qrDiskPath, qrFileN
   }
 }
 
+export async function syncIntakeToMicrosoftGraph({
+  fields,
+  photoAttachments = [],
+  csvAttachment = null,
+}) {
+  if (!isMicrosoftGraphIntakesConfigured()) {
+    throw new Error('Microsoft Graph Intakes sync is not configured. Set MICROSOFT_GRAPH_INTAKES_LIST_SITE_ID and MICROSOFT_GRAPH_INTAKES_LIST_ID.');
+  }
+
+  const accessToken = await getValidAccessToken();
+  const sanitizedFields = compactFields(fields);
+  await validateListFields(accessToken, {
+    siteId: config.microsoftGraphIntakesListSiteId,
+    listId: config.microsoftGraphIntakesListId,
+    fields: sanitizedFields,
+  });
+
+  // Create item with only safe string fields first; patch the rest individually
+  // so any value error is reported with the exact field name.
+  const createOnlyKeys = new Set([
+    config.microsoftGraphIntakesFieldTitle,
+    config.microsoftGraphIntakesFieldTypeOfDonation,
+    config.microsoftGraphIntakesFieldCompanyName,
+    config.microsoftGraphIntakesFieldCompanyId,
+    config.microsoftGraphIntakesFieldIntakeStatus,
+  ].filter(Boolean));
+
+  const createFields = {};
+  const deferredFields = {};
+  for (const [key, value] of Object.entries(sanitizedFields)) {
+    if (createOnlyKeys.has(key)) {
+      createFields[key] = value;
+    } else {
+      deferredFields[key] = value;
+    }
+  }
+
+  const listItem = await createListItem(accessToken, {
+    siteId: config.microsoftGraphIntakesListSiteId,
+    listId: config.microsoftGraphIntakesListId,
+    fields: createFields,
+  });
+
+  // Patch all deferred fields one-by-one for precise error reporting
+  if (Object.keys(deferredFields).length) {
+    await patchListItemFields(accessToken, {
+      siteId: config.microsoftGraphIntakesListSiteId,
+      listId: config.microsoftGraphIntakesListId,
+      listItemId: String(listItem.id),
+      fields: deferredFields,
+    });
+  }
+
+  const uploadedPhotos = [];
+  for (const file of photoAttachments) {
+    const fileName = sanitizeAttachmentFileName(file?.fileName || 'photo.jpg');
+    const contentType = file?.contentType || mimeTypeForFileName(fileName);
+    const fileBytes = readAttachmentBytes(file);
+    const upload = await uploadFileAsListAttachment(accessToken, {
+      siteId: config.microsoftGraphIntakesListSiteId,
+      listName: config.microsoftGraphIntakesListName,
+      listItemId: String(listItem.id),
+      fileName,
+      contentType,
+      fileBytes,
+    });
+    uploadedPhotos.push(upload);
+  }
+
+  let csvUpload = null;
+  if (csvAttachment?.content) {
+    csvUpload = await uploadFileAsListAttachment(accessToken, {
+      siteId: config.microsoftGraphIntakesListSiteId,
+      listName: config.microsoftGraphIntakesListName,
+      listItemId: String(listItem.id),
+      fileName: sanitizeAttachmentFileName(csvAttachment.fileName || 'mixed-pallet-items.csv'),
+      contentType: 'text/csv',
+      fileBytes: Buffer.from(String(csvAttachment.content), 'utf8'),
+    });
+  }
+
+  const sourceLinks = uploadedPhotos
+    .map(file => file.webUrl || file['@microsoft.graph.downloadUrl'])
+    .filter(Boolean);
+  const attachmentFolderLink = uploadedPhotos[0]?.attachmentFolderWebUrl
+    || csvUpload?.attachmentFolderWebUrl
+    || null;
+
+  const patchFields = {};
+  if (sourceLinks.length && config.microsoftGraphIntakesFieldSourceImageLinks) {
+    patchFields[config.microsoftGraphIntakesFieldSourceImageLinks] = sourceLinks.join('\n');
+  }
+  // Note: CsvAttachmentLink and AttachmentFolderLink are Hyperlink columns.
+  // To write URL values, change those columns in SharePoint to 'Single line of text'.
+  // The attachments themselves are already uploaded to the list item above.
+
+  if (Object.keys(patchFields).length) {
+    await patchListItemFields(accessToken, {
+      siteId: config.microsoftGraphIntakesListSiteId,
+      listId: config.microsoftGraphIntakesListId,
+      listItemId: String(listItem.id),
+      fields: patchFields,
+    });
+  }
+
+  return {
+    listItemId: String(listItem.id),
+    listItemWebUrl: listItem.webUrl || null,
+    sourceImageLinks: sourceLinks,
+    csvAttachmentLink: csvUpload?.webUrl || csvUpload?.['@microsoft.graph.downloadUrl'] || null,
+    attachmentFolderLink,
+  };
+}
+
 async function pollForDeviceCodeTokens(deviceCode) {
   const expiresAt = Number(deviceCode?.expiresAt ?? 0);
   let intervalSeconds = Number(deviceCode?.interval ?? 5);
@@ -347,8 +465,16 @@ async function createMicrosoftListItem(accessToken, company) {
     [config.microsoftGraphListFieldTimeCreated]: company.createdAt,
   };
 
+  return createListItem(accessToken, {
+    siteId: config.microsoftGraphListSiteId,
+    listId: config.microsoftGraphListId,
+    fields,
+  });
+}
+
+async function createListItem(accessToken, { siteId, listId, fields }) {
   const response = await fetch(
-    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/lists/${encodeURIComponent(config.microsoftGraphListId)}/items`,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/lists/${encodeURIComponent(listId)}/items`,
     {
       method: 'POST',
       headers: {
@@ -361,25 +487,38 @@ async function createMicrosoftListItem(accessToken, company) {
 
   const json = await response.json().catch(() => null);
   if (!response.ok) {
-    throw new Error(json?.error?.message ?? 'Failed to create Microsoft List item');
+    throw buildGraphError('Create list item failed', response, json, {
+      siteId,
+      listId,
+      fieldNames: Object.keys(fields || {}),
+    });
   }
 
   return json;
 }
 
 async function uploadQrAsListAttachment(accessToken, listItemId, qrDiskPath, qrFileName) {
-  const attachmentFolderPath = `/Lists/${config.microsoftGraphListName}/Attachments/${listItemId}`;
-  await ensureSiteDriveFolderPath(accessToken, attachmentFolderPath);
-
   const fileBytes = readFileSync(qrDiskPath);
-  const uploadPath = `${attachmentFolderPath}/${qrFileName}`;
+  return uploadFileAsListAttachment(accessToken, {
+    siteId: config.microsoftGraphListSiteId,
+    listName: config.microsoftGraphListName,
+    listItemId: String(listItemId),
+    fileName: sanitizeAttachmentFileName(qrFileName),
+    contentType: 'image/png',
+    fileBytes,
+  });
+}
+
+async function uploadFileAsListAttachment(accessToken, { siteId, listName, listItemId, fileName, contentType, fileBytes }) {
+  const folder = await ensureListAttachmentFolder(accessToken, siteId, listName, listItemId);
+  const uploadPath = `${folder.path}/${fileName}`;
   const response = await fetch(
-    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root:/${encodeOneDrivePath(uploadPath)}:/content`,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/drive/root:/${encodeOneDrivePath(uploadPath)}:/content`,
     {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'image/png',
+        'Content-Type': contentType,
       },
       body: fileBytes,
     }
@@ -387,10 +526,20 @@ async function uploadQrAsListAttachment(accessToken, listItemId, qrDiskPath, qrF
 
   const json = await response.json().catch(() => null);
   if (!response.ok) {
-    throw new Error(json?.error?.message ?? 'Failed to upload QR attachment to Microsoft List item');
+    throw buildGraphError('Attachment upload failed', response, json, {
+      siteId,
+      listName,
+      listItemId,
+      fileName,
+      contentType,
+    });
   }
 
-  return json;
+  return {
+    ...json,
+    attachmentFolderWebUrl: folder.webUrl,
+    attachmentFolderPath: folder.path,
+  };
 }
 
 async function updateMicrosoftListDocumentLink(accessToken, listItemId, documentLink) {
@@ -399,27 +548,98 @@ async function updateMicrosoftListDocumentLink(accessToken, listItemId, document
     return;
   }
 
-  const response = await fetch(
-    `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/lists/${encodeURIComponent(config.microsoftGraphListId)}/items/${encodeURIComponent(listItemId)}/fields`,
-    {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        [fieldName]: documentLink,
-      }),
-    }
-  );
+  await patchListItemFields(accessToken, {
+    siteId: config.microsoftGraphListSiteId,
+    listId: config.microsoftGraphListId,
+    listItemId,
+    fields: {
+      [fieldName]: documentLink,
+    },
+  });
+}
 
-  if (!response.ok) {
-    const json = await response.json().catch(() => null);
-    throw new Error(json?.error?.message ?? 'List item was created but failed to update document link field');
+async function patchListItemFields(accessToken, { siteId, listId, listItemId, fields }) {
+  if (!fields || !Object.keys(fields).length) {
+    return;
+  }
+
+  for (const [fieldName, fieldValue] of Object.entries(fields)) {
+    const response = await fetch(
+      `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/lists/${encodeURIComponent(listId)}/items/${encodeURIComponent(listItemId)}/fields`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ [fieldName]: fieldValue }),
+      }
+    );
+
+    if (!response.ok) {
+      const json = await response.json().catch(() => null);
+      throw buildGraphError('List item field patch failed', response, json, {
+        siteId,
+        listId,
+        listItemId,
+        fieldName,
+        fieldValue,
+      });
+    }
   }
 }
 
-async function ensureSiteDriveFolderPath(accessToken, folderPath) {
+async function validateListFields(accessToken, { siteId, listId, fields }) {
+  const response = await graphGet(
+    accessToken,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/lists/${encodeURIComponent(listId)}/columns?$select=name,displayName,choice,dateTime,number,text,hyperlinkOrPicture`
+  );
+
+  const json = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw buildGraphError('List schema lookup failed', response, json, { siteId, listId });
+  }
+
+  const columns = new Map((json?.value ?? []).map(column => [String(column?.name ?? ''), column]));
+  const unknownFields = Object.keys(fields || {}).filter(fieldName => !columns.has(fieldName));
+  if (unknownFields.length) {
+    throw new Error(`SharePoint rejected these unknown field internal names: ${unknownFields.join(', ')}`);
+  }
+
+  for (const [fieldName, fieldValue] of Object.entries(fields || {})) {
+    const column = columns.get(fieldName);
+    const choices = column?.choice?.choices;
+    if (Array.isArray(choices) && choices.length && typeof fieldValue === 'string') {
+      const isAllowed = choices.some(choice => String(choice) === fieldValue);
+      if (!isAllowed) {
+        throw new Error(`Field ${fieldName} has invalid choice value '${fieldValue}'. Allowed values: ${choices.join(', ')}`);
+      }
+    }
+  }
+}
+
+async function ensureListAttachmentFolder(accessToken, siteId, listName, listItemId) {
+  const attachmentFolderPath = `/Lists/${listName}/Attachments/${listItemId}`;
+  await ensureSiteDriveFolderPath(accessToken, siteId, attachmentFolderPath);
+
+  const folderResponse = await graphGet(
+    accessToken,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/drive/root:/${encodeOneDrivePath(attachmentFolderPath)}:`
+  );
+
+  if (!folderResponse.ok) {
+    const text = await folderResponse.text();
+    throw new Error(`Failed to resolve List attachment folder metadata: ${text}`);
+  }
+
+  const folderJson = await folderResponse.json();
+  return {
+    path: attachmentFolderPath,
+    webUrl: folderJson.webUrl || null,
+  };
+}
+
+async function ensureSiteDriveFolderPath(accessToken, siteId, folderPath) {
   const segments = folderPath
     .split('/')
     .filter(Boolean);
@@ -429,7 +649,7 @@ async function ensureSiteDriveFolderPath(accessToken, folderPath) {
     const nextPath = `${currentPath}/${segment}`;
     const existing = await graphGet(
       accessToken,
-      `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root:/${encodeOneDrivePath(nextPath)}:`
+      `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/drive/root:/${encodeOneDrivePath(nextPath)}:`
     );
 
     if (existing.ok) {
@@ -444,8 +664,8 @@ async function ensureSiteDriveFolderPath(accessToken, folderPath) {
 
     const parentPath = currentPath || '/';
     const createUrl = currentPath
-      ? `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root:/${encodeOneDrivePath(currentPath)}:/children`
-      : `${GRAPH_BASE}/sites/${encodeURIComponent(config.microsoftGraphListSiteId)}/drive/root/children`;
+      ? `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/drive/root:/${encodeOneDrivePath(currentPath)}:/children`
+      : `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}/drive/root/children`;
 
     const createResponse = await fetch(createUrl, {
       method: 'POST',
@@ -502,6 +722,58 @@ function encodeOneDrivePath(oneDrivePath) {
     .filter(Boolean)
     .map(segment => encodeURIComponent(segment))
     .join('/');
+}
+
+function sanitizeAttachmentFileName(fileName) {
+  return String(fileName ?? 'attachment.bin').replace(/[\\/:*?"<>|]/g, '_');
+}
+
+function readAttachmentBytes(attachment) {
+  if (attachment?.diskPath) {
+    return readFileSync(attachment.diskPath);
+  }
+  if (attachment?.fileBytes) {
+    return Buffer.isBuffer(attachment.fileBytes)
+      ? attachment.fileBytes
+      : Buffer.from(attachment.fileBytes);
+  }
+  throw new Error('Attachment is missing diskPath or fileBytes');
+}
+
+function mimeTypeForFileName(fileName) {
+  const ext = path.extname(String(fileName ?? '')).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.heic') return 'image/heic';
+  if (ext === '.heif') return 'image/heif';
+  if (ext === '.csv') return 'text/csv';
+  return 'image/jpeg';
+}
+
+function compactFields(fields) {
+  const result = {};
+  for (const [key, value] of Object.entries(fields || {})) {
+    if (!key) continue;
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' && !value.trim()) continue;
+    result[key] = value;
+  }
+  return result;
+}
+
+function buildGraphError(action, response, json, context = {}) {
+  const code = json?.error?.code ? String(json.error.code) : '';
+  const message = json?.error?.message ? String(json.error.message) : `HTTP ${response.status}`;
+  const requestId = response.headers.get('request-id') || response.headers.get('x-ms-request-id') || '';
+  const date = response.headers.get('date') || '';
+  const contextPairs = Object.entries(context)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key, value]) => `${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`);
+  const contextText = contextPairs.length ? ` Context: ${contextPairs.join('; ')}` : '';
+  const requestText = requestId ? ` requestId=${requestId}` : '';
+  const dateText = date ? ` timestamp=${date}` : '';
+  const codeText = code ? ` code=${code}` : '';
+  return new Error(`${action}: ${message}${codeText}${requestText}${dateText}.${contextText}`);
 }
 
 function sleep(ms) {
