@@ -227,8 +227,20 @@ export async function syncCompanyToMicrosoftGraph({ company, qrDiskPath, qrFileN
 
   try {
     const accessToken = await getValidAccessToken();
+    const siteInfo = await getGraphSiteInfo(accessToken, config.microsoftGraphListSiteId);
+    const sharePointAccessToken = await getSharePointAccessToken(siteInfo.webUrl);
+    const formDigestValue = await getSharePointFormDigest(siteInfo.webUrl, sharePointAccessToken);
     const listItem = await createMicrosoftListItem(accessToken, company);
-    const attachmentUpload = await uploadQrAsListAttachment(accessToken, listItem.id, qrDiskPath, qrFileName);
+    const attachmentUpload = await uploadQrAsListAttachment({
+      siteUrl: siteInfo.webUrl,
+      accessToken: sharePointAccessToken,
+      formDigestValue,
+      listId: config.microsoftGraphListId,
+      listName: config.microsoftGraphListName,
+      listItemId: String(listItem.id),
+      qrDiskPath,
+      qrFileName,
+    });
     const documentLink = attachmentUpload.webUrl ?? attachmentUpload['@microsoft.graph.downloadUrl'] ?? null;
 
     if (documentLink) {
@@ -267,6 +279,9 @@ export async function syncIntakeToMicrosoftGraph({
   }
 
   const accessToken = await getValidAccessToken();
+  const siteInfo = await getGraphSiteInfo(accessToken, config.microsoftGraphIntakesListSiteId);
+  const sharePointAccessToken = await getSharePointAccessToken(siteInfo.webUrl);
+  const formDigestValue = await getSharePointFormDigest(siteInfo.webUrl, sharePointAccessToken);
   const sanitizedFields = compactFields(fields);
   await validateListFields(accessToken, {
     siteId: config.microsoftGraphIntakesListSiteId,
@@ -315,8 +330,11 @@ export async function syncIntakeToMicrosoftGraph({
     const fileName = sanitizeAttachmentFileName(file?.fileName || 'photo.jpg');
     const contentType = file?.contentType || mimeTypeForFileName(fileName);
     const fileBytes = readAttachmentBytes(file);
-    const upload = await uploadFileAsListAttachment(accessToken, {
-      siteId: config.microsoftGraphIntakesListSiteId,
+    const upload = await uploadFileAsSharePointListItemAttachment({
+      siteUrl: siteInfo.webUrl,
+      accessToken: sharePointAccessToken,
+      formDigestValue,
+      listId: config.microsoftGraphIntakesListId,
       listName: config.microsoftGraphIntakesListName,
       listItemId: String(listItem.id),
       fileName,
@@ -328,8 +346,11 @@ export async function syncIntakeToMicrosoftGraph({
 
   let csvUpload = null;
   if (csvAttachment?.content) {
-    csvUpload = await uploadFileAsListAttachment(accessToken, {
-      siteId: config.microsoftGraphIntakesListSiteId,
+    csvUpload = await uploadFileAsSharePointListItemAttachment({
+      siteUrl: siteInfo.webUrl,
+      accessToken: sharePointAccessToken,
+      formDigestValue,
+      listId: config.microsoftGraphIntakesListId,
       listName: config.microsoftGraphIntakesListName,
       listItemId: String(listItem.id),
       fileName: sanitizeAttachmentFileName(csvAttachment.fileName || 'mixed-pallet-items.csv'),
@@ -456,6 +477,68 @@ async function getValidAccessToken() {
   return json.access_token;
 }
 
+async function getSharePointAccessToken(siteUrl) {
+  const cache = readTokenCache();
+  if (!cache?.refresh_token) {
+    throw new Error('Microsoft Graph token cache is missing a refresh token. Reconnect your account.');
+  }
+
+  const origin = new URL(siteUrl).origin;
+  const requestedScope = `${origin}/.default offline_access`;
+  const response = await fetch(`${OAUTH_BASE}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: config.microsoftGraphClientId,
+      grant_type: 'refresh_token',
+      refresh_token: cache.refresh_token,
+      scope: requestedScope,
+    }),
+  });
+
+  const json = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw buildGraphError('SharePoint token request failed', response, json, {
+      siteUrl,
+      requestedScope,
+    });
+  }
+
+  return json.access_token;
+}
+
+async function getGraphSiteInfo(accessToken, siteId) {
+  const response = await graphGet(
+    accessToken,
+    `${GRAPH_BASE}/sites/${encodeURIComponent(siteId)}?$select=id,webUrl,displayName`
+  );
+  const json = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw buildGraphError('Graph site lookup failed', response, json, { siteId });
+  }
+  return json;
+}
+
+async function getSharePointFormDigest(siteUrl, accessToken) {
+  const response = await fetch(`${siteUrl}/_api/contextinfo`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json;odata=verbose',
+      'Content-Type': 'application/json;odata=verbose',
+    },
+  });
+
+  const json = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw buildGraphError('SharePoint contextinfo failed', response, json, { siteUrl });
+  }
+
+  return json?.d?.GetContextWebInformation?.FormDigestValue
+    || json?.FormDigestValue
+    || null;
+}
+
 async function createMicrosoftListItem(accessToken, company) {
   const fields = {
     [config.microsoftGraphListFieldCompanyName]: company.name,
@@ -497,16 +580,78 @@ async function createListItem(accessToken, { siteId, listId, fields }) {
   return json;
 }
 
-async function uploadQrAsListAttachment(accessToken, listItemId, qrDiskPath, qrFileName) {
+async function uploadQrAsListAttachment({
+  siteUrl,
+  accessToken,
+  formDigestValue,
+  listId,
+  listName,
+  listItemId,
+  qrDiskPath,
+  qrFileName,
+}) {
   const fileBytes = readFileSync(qrDiskPath);
-  return uploadFileAsListAttachment(accessToken, {
-    siteId: config.microsoftGraphListSiteId,
-    listName: config.microsoftGraphListName,
+  return uploadFileAsSharePointListItemAttachment({
+    siteUrl,
+    accessToken,
+    formDigestValue,
+    listId,
+    listName,
     listItemId: String(listItemId),
     fileName: sanitizeAttachmentFileName(qrFileName),
     contentType: 'image/png',
     fileBytes,
   });
+}
+
+async function uploadFileAsSharePointListItemAttachment({
+  siteUrl,
+  accessToken,
+  formDigestValue,
+  listId,
+  listName,
+  listItemId,
+  fileName,
+  contentType,
+  fileBytes,
+}) {
+  const escapedFileName = encodeSharePointAttachmentFileName(fileName);
+  const response = await fetch(
+    `${siteUrl}/_api/web/lists(guid'${encodeURIComponent(listId)}')/items(${encodeURIComponent(listItemId)})/AttachmentFiles/add(FileName='${escapedFileName}')`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json;odata=verbose',
+        'Content-Type': contentType || 'application/octet-stream',
+        'X-RequestDigest': formDigestValue,
+      },
+      body: fileBytes,
+    }
+  );
+
+  const json = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw buildGraphError('SharePoint attachment upload failed', response, json, {
+      siteUrl,
+      listId,
+      listName,
+      listItemId,
+      fileName,
+      contentType,
+    });
+  }
+
+  const attachment = json?.d || json;
+  const serverRelativeUrl = attachment?.ServerRelativeUrl || attachment?.ServerRelativePath?.DecodedUrl || null;
+  const webUrl = serverRelativeUrl ? new URL(serverRelativeUrl, siteUrl).toString() : null;
+  return {
+    ...attachment,
+    webUrl,
+    serverRelativeUrl,
+    attachmentFolderWebUrl: serverRelativeUrl ? new URL(serverRelativeUrl.substring(0, serverRelativeUrl.lastIndexOf('/')), siteUrl).toString() : null,
+    attachmentFolderPath: serverRelativeUrl ? serverRelativeUrl.substring(0, serverRelativeUrl.lastIndexOf('/')) : null,
+  };
 }
 
 async function uploadFileAsListAttachment(accessToken, { siteId, listName, listItemId, fileName, contentType, fileBytes }) {
@@ -725,7 +870,11 @@ function encodeOneDrivePath(oneDrivePath) {
 }
 
 function sanitizeAttachmentFileName(fileName) {
-  return String(fileName ?? 'attachment.bin').replace(/[\\/:*?"<>|]/g, '_');
+  return String(fileName ?? 'attachment.bin').replace(/[\\/:*?"<>|']/g, '_');
+}
+
+function encodeSharePointAttachmentFileName(fileName) {
+  return String(fileName ?? 'attachment.bin').replaceAll("'", "''");
 }
 
 function readAttachmentBytes(attachment) {
@@ -762,8 +911,14 @@ function compactFields(fields) {
 }
 
 function buildGraphError(action, response, json, context = {}) {
-  const code = json?.error?.code ? String(json.error.code) : '';
-  const message = json?.error?.message ? String(json.error.message) : `HTTP ${response.status}`;
+  const code = json?.error?.code
+    ? String(json.error.code)
+    : (json?.error ? String(json.error) : '');
+  const message = json?.error?.message
+    ? String(json.error.message)
+    : (json?.error_description
+        ? String(json.error_description)
+        : (json?.message ? String(json.message) : `HTTP ${response.status}`));
   const requestId = response.headers.get('request-id') || response.headers.get('x-ms-request-id') || '';
   const date = response.headers.get('date') || '';
   const contextPairs = Object.entries(context)
