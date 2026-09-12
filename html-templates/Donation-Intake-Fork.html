@@ -1,0 +1,753 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Document Intake</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #f5f5f5; color: #111;
+      min-height: 100dvh;
+      display: flex; flex-direction: column; align-items: center;
+      padding: 24px 16px;
+    }
+    h1  { font-size: 1.4rem; margin-bottom: 8px; text-align: center; }
+    p.sub { font-size: 0.9rem; color: #555; text-align: center; margin-bottom: 28px; }
+    .card {
+      background: #fff; border-radius: 12px;
+      box-shadow: 0 2px 12px rgba(0,0,0,.1);
+      padding: 24px; width: 100%; max-width: 520px;
+    }
+    .choice-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .choice-btn {
+      display: block;
+      width: 100%; text-align: left;
+      border: 1px solid #e5e7eb; border-radius: 10px;
+      background: #fff; padding: 14px; cursor: pointer;
+      color: inherit; text-decoration: none;
+    }
+    .choice-btn strong { display: block; font-size: 1rem; color: #111827; margin-bottom: 4px; }
+    .choice-btn span { color: #4b5563; font-size: 0.9rem; }
+    .choice-btn:hover { border-color: #2563eb; }
+    label.upload-box {
+      display: flex; flex-direction: column; align-items: center;
+      justify-content: center; gap: 12px;
+      border: 2px dashed #bbb; border-radius: 8px;
+      padding: 24px 16px; cursor: pointer; transition: border-color .2s;
+    }
+    label.upload-box:hover, label.upload-box.has-file { border-color: #2563eb; }
+    label.upload-box svg { width: 44px; height: 44px; color: #999; }
+    label.upload-box span { font-size: 0.95rem; color: #555; text-align: center; }
+    label.upload-box span.hint { font-size: 0.78rem; color: #aaa; }
+    input[type=file] { display: none; }
+    #preview { display: none; margin-top: 16px; text-align: center; }
+    #preview img { max-width: 100%; max-height: 200px; border-radius: 8px; }
+    #confirmStep, #labelFlow, #mixedFlow, #mixedResultStep, #doneStep { display: none; }
+    .section-label {
+      font-size: 0.78rem; font-weight: 600; color: #888;
+      text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px;
+    }
+    .fields-grid {
+      display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 18px;
+    }
+    .field {
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .field span {
+      font-size: 0.85rem; color: #4b5563; font-weight: 600;
+    }
+    .field input {
+      width: 100%; padding: 12px;
+      border: 1px solid #ddd; border-radius: 8px;
+      font-size: 0.95rem;
+    }
+    .field input:focus {
+      outline: none; border-color: #2563eb;
+    }
+    .field input[readonly] {
+      background: #f3f4f6;
+      color: #6b7280;
+    }
+    textarea {
+      width: 100%; min-height: 140px; padding: 12px;
+      border: 1px solid #ddd; border-radius: 8px;
+      font-size: 0.95rem; line-height: 1.5; resize: vertical;
+    }
+    textarea:focus { outline: none; border-color: #2563eb; }
+    .ocr-error-box {
+      background: #fef2f2; border: 1px solid #fecaca;
+      border-radius: 8px; padding: 12px 14px; margin-bottom: 12px;
+      font-size: 0.88rem; color: #b91c1c;
+    }
+    .persisted-preview {
+      margin-bottom: 16px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #fff;
+    }
+    .persisted-preview img {
+      width: 100%;
+      max-height: 260px;
+      object-fit: contain;
+      display: block;
+      background: #f9fafb;
+    }
+    .thumb-grid {
+      margin-top: 14px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+    }
+    .thumb {
+      border: 1px solid #ddd; border-radius: 8px; padding: 6px;
+      background: #fff;
+    }
+    .thumb img { width: 100%; height: 110px; object-fit: cover; border-radius: 6px; display: block; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td { border: 1px solid #e5e7eb; padding: 8px; font-size: 0.85rem; text-align: left; }
+    th { background: #f9fafb; }
+    .table-input {
+      width: 100%;
+      padding: 8px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      font-size: 0.85rem;
+    }
+    .table-btn {
+      width: auto;
+      margin-top: 0;
+      padding: 8px 10px;
+      border: 1px solid #e5e7eb;
+      background: #fff;
+      border-radius: 6px;
+      color: #374151;
+      cursor: pointer;
+    }
+    .btn {
+      display: block; width: 100%; margin-top: 16px; padding: 14px;
+      background: #2563eb; color: #fff; border: none; border-radius: 8px;
+      font-size: 1rem; font-weight: 600; cursor: pointer; transition: background .2s;
+    }
+    .btn:disabled { background: #93b4f7; cursor: not-allowed; }
+    .btn:not(:disabled):hover { background: #1d4ed8; }
+    .btn.secondary { background: #f3f4f6; color: #374151; }
+    .btn.secondary:hover { background: #e5e7eb; }
+    #status { margin-top: 14px; font-size: 0.9rem; text-align: center; color: #555; min-height: 1.2em; }
+    #status.error   { color: #dc2626; }
+    #status.success { color: #16a34a; }
+    .spinner {
+      display: inline-block; width: 18px; height: 18px;
+      border: 3px solid #ccc; border-top-color: #2563eb;
+      border-radius: 50%; animation: spin .7s linear infinite;
+      vertical-align: middle; margin-right: 6px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #doneStep { text-align: center; padding: 16px 0; }
+    #doneStep svg { width: 56px; height: 56px; color: #16a34a; margin-bottom: 12px; }
+    #doneStep p { color: #555; font-size: 0.95rem; }
+  </style>
+</head>
+<body>
+  <h1>Donation Intake</h1>
+  <p class="sub">Choose intake type, then upload image(s) for OCR analysis.</p>
+
+  <div class="card">
+    <div id="forkStep">
+      <p class="section-label">Choose Intake Path</p>
+      <div class="choice-grid">
+        <a id="chooseLabelFlow" class="choice-btn" href="#">
+          <strong>Scan Label</strong>
+          <span>Single photo label extraction and manual review.</span>
+        </a>
+        <a id="chooseMixedFlow" class="choice-btn" href="#">
+          <strong>Miscellaneous / Mixed Pallet</strong>
+          <span>Capture up to 10 photos and generate summary + item CSV.</span>
+        </a>
+      </div>
+    </div>
+
+    <div id="labelFlow">
+      <div id="uploadStep">
+        <form id="uploadForm">
+          <label class="upload-box" id="dropLabel" for="imageInput">
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+                d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>
+            </svg>
+            <span id="labelText">Tap to take a photo or choose a file</span>
+            <span class="hint">JPEG, PNG, WEBP · max 10 MB</span>
+            <input type="file" id="imageInput" name="image" accept="image/*" capture="environment" />
+          </label>
+          <div id="preview"><img id="previewImg" src="" alt="Preview" /></div>
+          <button type="submit" class="btn" id="uploadBtn" disabled>Upload Document</button>
+          <button type="button" class="btn secondary" id="backToForkFromLabelUpload">Back</button>
+        </form>
+      </div>
+
+      <div id="confirmStep">
+        <div id="ocrErrorBox" class="ocr-error-box" style="display:none"></div>
+        <div id="confirmPreview" class="persisted-preview" style="display:none">
+          <img id="confirmPreviewImg" src="" alt="Uploaded document preview" />
+        </div>
+        <p class="section-label">Donation Details</p>
+        <div class="fields-grid">
+          <label class="field">
+            <span>Company Name</span>
+            <input id="companyNameInput" type="text" placeholder="Company name" readonly />
+          </label>
+          <label class="field">
+            <span>Quantity</span>
+            <input id="quantityInput" type="text" placeholder="Quantity" required />
+          </label>
+        </div>
+
+        <p class="section-label">Extracted Fields — review and edit if needed</p>
+        <div class="fields-grid">
+          <label class="field">
+            <span>Expiratation Date</span>
+            <input id="expirationDateInput" type="text" placeholder="YYYY-MM-DD or Not Visible" />
+          </label>
+          <label class="field">
+            <span>Expiration Date (Raw)</span>
+            <input id="expirationDateRawInput" type="text" placeholder="Original date text" />
+          </label>
+          <label class="field">
+            <span>Lot Number</span>
+            <input id="lotNumberInput" type="text" placeholder="Lot number" />
+          </label>
+          <label class="field">
+            <span>Serial Number</span>
+            <input id="serialNumberInput" type="text" placeholder="Serial number" />
+          </label>
+          <label class="field">
+            <span>Model Number</span>
+            <input id="modelNumberInput" type="text" placeholder="Model number" />
+          </label>
+          <label class="field">
+            <span>Manufacturer</span>
+            <input id="manufacturerInput" type="text" placeholder="Manufacturer" />
+          </label>
+        </div>
+        <p class="section-label" style="margin-top:12px">All Extracted Information</p>
+        <textarea id="additionalInformationArea" placeholder="Any additional OCR text or notes."></textarea>
+        <p class="section-label" style="margin-top:12px">Additional Notes</p>
+        <textarea id="additionalNotesArea" placeholder="Any extra notes for staff or supervisor."></textarea>
+        <button class="btn" id="confirmBtn">Send for Approval</button>
+        <button class="btn secondary" id="retryOcrBtn" style="margin-top:10px">Retry OCR</button>
+        <button class="btn secondary" id="reUploadBtn" style="margin-top:10px">Upload a Different Image</button>
+      </div>
+    </div>
+
+    <div id="mixedFlow">
+      <p class="section-label">Mixed Pallet Photos (up to 10)</p>
+      <label class="upload-box" for="mixedImageInput">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+            d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>
+        </svg>
+        <span id="mixedLabelText">Tap to add photo</span>
+        <span class="hint">JPEG, PNG, WEBP · max 10 MB each</span>
+        <input type="file" id="mixedImageInput" accept="image/*" capture="environment" />
+      </label>
+
+      <div id="mixedThumbGrid" class="thumb-grid"></div>
+      <button type="button" class="btn" id="analyzeMixedBtn" disabled>Analyze Mixed Pallet</button>
+      <button type="button" class="btn secondary" id="backToForkFromMixed">Back</button>
+    </div>
+
+    <div id="mixedResultStep">
+      <p class="section-label">Details</p>
+      <div class="fields-grid" style="margin-bottom:0">
+        <label class="field" style="grid-column:1 / -1;">
+          <span>Company Name</span>
+          <input id="mixedCompanyNameInput" type="text" placeholder="Company name" readonly />
+        </label>
+      </div>
+
+      <div id="mixedResultPreview" class="persisted-preview" style="display:none; margin-top:12px;">
+        <img id="mixedResultPreviewImg" src="" alt="Uploaded mixed pallet preview" />
+      </div>
+
+      <p class="section-label" style="margin-top:14px">Summary</p>
+      <textarea id="mixedSummaryArea" placeholder="Summary" style="min-height:120px"></textarea>
+
+      <p class="section-label" style="margin-top:12px">Identified Items</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Item Name</th>
+            <th>Item Quantity</th>
+            <th>Confidence Score</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="mixedRowsBody"></tbody>
+      </table>
+
+      <button type="button" class="btn secondary" id="addMixedRowBtn">Add Row</button>
+      <button type="button" class="btn secondary" id="downloadCsvBtn">Download CSV</button>
+
+      <p class="section-label" style="margin-top:14px">Additional Notes</p>
+      <textarea id="mixedAdditionalNotesArea" placeholder="Any extra notes for staff or supervisor."></textarea>
+
+      <button type="button" class="btn" id="sendMixedBtn">Send for Approval</button>
+      <button type="button" class="btn secondary" id="backToMixedUpload">Back to Photos</button>
+    </div>
+
+    <div id="doneStep">
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+          d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
+      </svg>
+      <p>Your document has been submitted successfully.</p>
+      <button type="button" class="btn secondary" id="startOverBtn">Start Over</button>
+    </div>
+
+    <p id="status"></p>
+  </div>
+
+  <script>
+    const COMPANY_NAME = 'Mock company name';
+    const MIXED_COMPANY_NAME = 'new company';
+    const MOCK_EXTRACTED_PARAGRAPH = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.';
+    const $ = id => document.getElementById(id);
+
+    let currentLabelImageUrl = '';
+    let mixedSelectedFile = null;
+    let mixedSelectedImageUrl = '';
+
+    function setStepVisibility(activeId) {
+      const ids = ['forkStep', 'labelFlow', 'mixedFlow', 'mixedResultStep', 'doneStep'];
+      for (const id of ids) {
+        const el = $(id);
+        if (el) el.style.display = id === activeId ? 'block' : 'none';
+      }
+    }
+
+    function openForkStep() {
+      setStepVisibility('forkStep');
+      setStatus('', '');
+    }
+
+    function openLabelFlow() {
+      setStepVisibility('labelFlow');
+      $('uploadStep').style.display = '';
+      $('confirmStep').style.display = 'none';
+      setStatus('', '');
+    }
+
+    function openMixedFlow() {
+      setStepVisibility('mixedFlow');
+      setStatus('', '');
+    }
+
+    function openMixedResultStep() {
+      setStepVisibility('mixedResultStep');
+      $('mixedCompanyNameInput').value = MIXED_COMPANY_NAME;
+      if (mixedSelectedImageUrl) {
+        $('mixedResultPreviewImg').src = mixedSelectedImageUrl;
+        $('mixedResultPreview').style.display = 'block';
+      } else {
+        $('mixedResultPreviewImg').src = '';
+        $('mixedResultPreview').style.display = 'none';
+      }
+      setStatus('', '');
+    }
+
+    function openDoneStep() {
+      setStepVisibility('doneStep');
+      setStatus('success', '');
+    }
+
+    function bindClick(id, handler) {
+      const element = $(id);
+      if (!element) return;
+      element.onclick = event => {
+        event.preventDefault();
+        handler();
+      };
+    }
+
+    bindClick('chooseLabelFlow', openLabelFlow);
+    bindClick('chooseMixedFlow', openMixedFlow);
+
+    $('backToForkFromLabelUpload').addEventListener('click', () => {
+      resetLabelFlow();
+      openForkStep();
+    });
+
+    $('startOverBtn').addEventListener('click', () => {
+      resetLabelFlow();
+      resetMixedFlow();
+      openForkStep();
+      $('doneStep').style.display = 'none';
+      setStatus('', '');
+    });
+
+    $('backToForkFromMixed').addEventListener('click', () => {
+      openForkStep();
+      setStatus('', '');
+    });
+
+    $('backToMixedUpload').addEventListener('click', () => {
+      openMixedFlow();
+      setStatus('', '');
+    });
+
+    $('imageInput').addEventListener('change', () => {
+      const file = $('imageInput').files[0];
+      if (!file) return;
+      $('labelText').textContent = file.name;
+      $('dropLabel').classList.add('has-file');
+      $('previewImg').src = URL.createObjectURL(file);
+      $('preview').style.display = 'block';
+      $('uploadBtn').disabled = false;
+    });
+
+    $('uploadForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      if (!$('imageInput').files[0]) return;
+
+      setStatus('', '<span class="spinner"></span>Uploading and reading document…');
+      $('uploadBtn').disabled = true;
+
+      try {
+        const mockResult = await mockUploadAndExtract();
+        showConfirmStep(mockResult);
+      } catch (err) {
+        setStatus('error', 'Upload failed: ' + err.message);
+        $('uploadBtn').disabled = false;
+      }
+    });
+
+    $('confirmBtn').addEventListener('click', async e => {
+      e.preventDefault();
+      const quantity = $('quantityInput').value.trim();
+      if (!quantity) {
+        setStatus('error', 'Quantity is required.');
+        return;
+      }
+
+      setStatus('', '<span class="spinner"></span>Submitting…');
+      $('confirmBtn').disabled = true;
+
+      await new Promise(resolve => setTimeout(resolve, 700));
+      openDoneStep();
+    });
+
+    $('retryOcrBtn').addEventListener('click', async e => {
+      e.preventDefault();
+      setStatus('', '<span class="spinner"></span>Retrying OCR…');
+      $('retryOcrBtn').disabled = true;
+
+      try {
+        const retryResult = await mockUploadAndExtract();
+        showConfirmStep(retryResult);
+      } catch (err) {
+        setStatus('error', 'Retry failed: ' + err.message);
+      } finally {
+        $('retryOcrBtn').disabled = false;
+      }
+    });
+
+    $('reUploadBtn').addEventListener('click', e => {
+      e.preventDefault();
+      $('imageInput').value = '';
+      $('previewImg').src = '';
+      $('preview').style.display = 'none';
+      $('labelText').textContent = 'Tap to take a photo or choose a file';
+      $('dropLabel').classList.remove('has-file');
+      $('uploadBtn').disabled = true;
+      resetConfirmFields();
+      $('confirmStep').style.display = 'none';
+      $('uploadStep').style.display = '';
+      setStatus('', '');
+    });
+
+    $('mixedImageInput').addEventListener('change', () => {
+      const file = $('mixedImageInput').files[0];
+      if (!file) return;
+      mixedSelectedFile = file;
+      mixedSelectedImageUrl = URL.createObjectURL(file);
+      $('mixedLabelText').textContent = file.name;
+      $('analyzeMixedBtn').disabled = false;
+      renderMixedThumbPreview();
+      setStatus('', '');
+    });
+
+    $('analyzeMixedBtn').addEventListener('click', async () => {
+      if (!mixedSelectedFile) return;
+      $('analyzeMixedBtn').disabled = true;
+      setStatus('', '<span class="spinner"></span>Analyzing mixed pallet…');
+      await mockAnalyzeMixedPallet();
+      openMixedResultStep();
+      $('analyzeMixedBtn').disabled = false;
+    });
+
+    $('addMixedRowBtn').addEventListener('click', () => {
+      $('mixedRowsBody').appendChild(createMixedRow({
+        itemName: '',
+        itemQuantity: '',
+        confidenceScore: '',
+      }));
+    });
+
+    $('downloadCsvBtn').addEventListener('click', () => {
+      const csvText = buildMixedCsvFromTable();
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'mixed-pallet-items.csv';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    });
+
+    $('sendMixedBtn').addEventListener('click', async () => {
+      const summary = $('mixedSummaryArea').value.trim();
+      if (!summary) {
+        setStatus('error', 'Summary is required.');
+        return;
+      }
+
+      $('sendMixedBtn').disabled = true;
+      setStatus('', '<span class="spinner"></span>Submitting…');
+      await new Promise(resolve => setTimeout(resolve, 700));
+      $('sendMixedBtn').disabled = false;
+      openDoneStep();
+    });
+
+    async function mockUploadAndExtract() {
+      await new Promise(resolve => setTimeout(resolve, 900));
+      const today = new Date();
+      const yyyy = today.getFullYear();
+      const mm = String(today.getMonth() + 1).padStart(2, '0');
+      const dd = String(today.getDate()).padStart(2, '0');
+      const currentDate = yyyy + '-' + mm + '-' + dd;
+
+      currentLabelImageUrl = $('previewImg').src || currentLabelImageUrl;
+
+      return {
+        imageUrl: currentLabelImageUrl,
+        extractedFields: {
+          expirationDate: currentDate,
+          expirationDateRaw: currentDate,
+          lotNumber: 'mock',
+          serialNumber: 'mock',
+          modelNumber: 'mock',
+          manufacturer: 'Not Visible',
+          additionalInformation: MOCK_EXTRACTED_PARAGRAPH,
+          rawOcrText: MOCK_EXTRACTED_PARAGRAPH,
+        },
+      };
+    }
+
+    function showConfirmStep(payload) {
+      const data = payload || {};
+      const fields = normalizeClientFields(data.extractedFields);
+
+      $('uploadStep').style.display = 'none';
+      $('confirmStep').style.display = 'block';
+      $('companyNameInput').value = COMPANY_NAME;
+      $('quantityInput').value = $('quantityInput').value || '1';
+
+      if (data.imageUrl) {
+        $('confirmPreviewImg').src = data.imageUrl;
+        $('confirmPreview').style.display = 'block';
+      } else {
+        $('confirmPreviewImg').src = '';
+        $('confirmPreview').style.display = 'none';
+      }
+
+      $('expirationDateInput').value = fields.expirationDate;
+      $('expirationDateRawInput').value = fields.expirationDateRaw;
+      $('lotNumberInput').value = fields.lotNumber;
+      $('serialNumberInput').value = fields.serialNumber;
+      $('modelNumberInput').value = fields.modelNumber;
+      $('manufacturerInput').value = fields.manufacturer;
+      $('additionalInformationArea').value = fields.additionalInformation;
+
+      $('ocrErrorBox').style.display = 'none';
+      setStatus('', '');
+      $('confirmBtn').disabled = false;
+    }
+
+    async function mockAnalyzeMixedPallet() {
+      await new Promise(resolve => setTimeout(resolve, 900));
+      $('mixedCompanyNameInput').value = MIXED_COMPANY_NAME;
+      $('mixedSummaryArea').value = MOCK_EXTRACTED_PARAGRAPH;
+      renderMockMixedRows();
+    }
+
+    function renderMixedThumbPreview() {
+      const container = $('mixedThumbGrid');
+      container.innerHTML = '';
+      if (!mixedSelectedImageUrl) return;
+
+      const card = document.createElement('div');
+      card.className = 'thumb';
+      const img = document.createElement('img');
+      img.src = mixedSelectedImageUrl;
+      img.alt = 'Mixed pallet photo';
+      card.appendChild(img);
+      container.appendChild(card);
+    }
+
+    function renderMockMixedRows() {
+      const body = $('mixedRowsBody');
+      body.innerHTML = '';
+
+      const scores = ['0.95', '0.90', '0.85', '0.80', '0.75'];
+      for (let index = 0; index < 5; index += 1) {
+        body.appendChild(createMixedRow({
+          itemName: 'item #' + (index + 1),
+          itemQuantity: '1 box',
+          confidenceScore: scores[index],
+        }));
+      }
+    }
+
+    function createMixedRow(row = {}) {
+      const tr = document.createElement('tr');
+
+      const tdName = document.createElement('td');
+      const nameInput = document.createElement('input');
+      nameInput.className = 'table-input';
+      nameInput.type = 'text';
+      nameInput.value = row.itemName ?? '';
+      tdName.appendChild(nameInput);
+
+      const tdQty = document.createElement('td');
+      const qtyInput = document.createElement('input');
+      qtyInput.className = 'table-input';
+      qtyInput.type = 'text';
+      qtyInput.value = row.itemQuantity ?? '';
+      tdQty.appendChild(qtyInput);
+
+      const tdScore = document.createElement('td');
+      const scoreInput = document.createElement('input');
+      scoreInput.className = 'table-input';
+      scoreInput.type = 'text';
+      scoreInput.value = row.confidenceScore ?? '';
+      tdScore.appendChild(scoreInput);
+
+      const tdActions = document.createElement('td');
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'table-btn';
+      removeBtn.textContent = 'Remove';
+      removeBtn.addEventListener('click', () => {
+        tr.remove();
+      });
+      tdActions.appendChild(removeBtn);
+
+      tr.appendChild(tdName);
+      tr.appendChild(tdQty);
+      tr.appendChild(tdScore);
+      tr.appendChild(tdActions);
+      return tr;
+    }
+
+    function buildMixedCsvFromTable() {
+      const rows = Array.from($('mixedRowsBody').querySelectorAll('tr'));
+      const csvRows = rows
+        .map(tr => {
+          const inputs = tr.querySelectorAll('input');
+          if (inputs.length < 3) return null;
+          const itemName = inputs[0].value.trim();
+          const itemQuantity = inputs[1].value.trim();
+          const confidenceScore = inputs[2].value.trim();
+          if (!itemName && !itemQuantity && !confidenceScore) return null;
+          return [csvEscapeClient(itemName), csvEscapeClient(itemQuantity), csvEscapeClient(confidenceScore)].join(',');
+        })
+        .filter(Boolean);
+
+      return ['item name,item quantity,confidence score', ...csvRows].join('\r\n');
+    }
+
+    function csvEscapeClient(value) {
+      const str = String(value ?? '');
+      if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+        return '"' + str.replace(/"/g, '""') + '"';
+      }
+      return str;
+    }
+
+    function normalizeClientFields(fields) {
+      const source = fields && typeof fields === 'object' ? fields : {};
+      return {
+        expirationDate: visibleValue(source.expirationDate),
+        expirationDateRaw: visibleValue(source.expirationDateRaw),
+        lotNumber: visibleValue(source.lotNumber),
+        serialNumber: visibleValue(source.serialNumber),
+        modelNumber: visibleValue(source.modelNumber),
+        manufacturer: visibleValue(source.manufacturer),
+        additionalInformation: visibleValue(source.additionalInformation),
+      };
+    }
+
+    function visibleValue(value) {
+      if (typeof value !== 'string') return 'Not Visible';
+      const trimmed = value.trim();
+      return trimmed.length ? trimmed : 'Not Visible';
+    }
+
+    function resetConfirmFields() {
+      $('companyNameInput').value = COMPANY_NAME;
+      $('quantityInput').value = '';
+      $('expirationDateInput').value = 'Not Visible';
+      $('expirationDateRawInput').value = 'Not Visible';
+      $('lotNumberInput').value = 'Not Visible';
+      $('serialNumberInput').value = 'Not Visible';
+      $('modelNumberInput').value = 'Not Visible';
+      $('manufacturerInput').value = 'Not Visible';
+      $('additionalInformationArea').value = 'Not Visible';
+      $('additionalNotesArea').value = '';
+      $('confirmPreviewImg').src = '';
+      $('confirmPreview').style.display = 'none';
+      $('ocrErrorBox').style.display = 'none';
+      $('confirmBtn').disabled = false;
+    }
+
+    function resetLabelFlow() {
+      currentLabelImageUrl = '';
+      $('imageInput').value = '';
+      $('previewImg').src = '';
+      $('preview').style.display = 'none';
+      $('labelText').textContent = 'Tap to take a photo or choose a file';
+      $('dropLabel').classList.remove('has-file');
+      $('uploadBtn').disabled = true;
+      resetConfirmFields();
+      $('confirmStep').style.display = 'none';
+      $('uploadStep').style.display = '';
+    }
+
+    function resetMixedFlow() {
+      mixedSelectedFile = null;
+      mixedSelectedImageUrl = '';
+      $('mixedImageInput').value = '';
+      $('mixedLabelText').textContent = 'Tap to add photo';
+      $('mixedThumbGrid').innerHTML = '';
+      $('analyzeMixedBtn').disabled = true;
+      $('mixedCompanyNameInput').value = MIXED_COMPANY_NAME;
+      $('mixedSummaryArea').value = '';
+      $('mixedRowsBody').innerHTML = '';
+      $('mixedAdditionalNotesArea').value = '';
+      $('mixedResultPreviewImg').src = '';
+      $('mixedResultPreview').style.display = 'none';
+      $('sendMixedBtn').disabled = false;
+    }
+
+    function setStatus(cls, html) {
+      const el = $('status');
+      el.className = cls;
+      el.innerHTML = html;
+    }
+
+    openForkStep();
+  </script>
+</body>
+</html>

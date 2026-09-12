@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Company Setup — QR Scanner</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .container {
+      background: #fff;
+      border-radius: 12px;
+      box-shadow: 0 20px 60px rgba(0,0,0,.3);
+      padding: 40px;
+      width: 100%;
+      max-width: 600px;
+    }
+    h1 { font-size: 1.8rem; margin-bottom: 8px; color: #111; }
+    p.subtitle { font-size: 0.95rem; color: #666; margin-bottom: 32px; }
+    .form-group {
+      margin-bottom: 20px;
+    }
+    label {
+      display: block;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: #333;
+      margin-bottom: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 12px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-size: 0.95rem;
+    }
+    input:focus { outline: none; border-color: #667eea; box-shadow: 0 0 0 3px rgba(102,126,234,.1); }
+    .btn {
+      width: 100%;
+      padding: 14px;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform .2s, box-shadow .2s;
+      margin-top: 24px;
+    }
+    .btn:hover { transform: translateY(-2px); box-shadow: 0 10px 20px rgba(102,126,234,.3); }
+    .btn:disabled { background: #ccc; cursor: not-allowed; transform: none; }
+    #status {
+      margin-top: 16px;
+      font-size: 0.9rem;
+      text-align: center;
+      min-height: 1.2em;
+    }
+    #status.error { color: #dc2626; }
+    #status.success { color: #16a34a; }
+    .spinner {
+      display: inline-block;
+      width: 16px;
+      height: 16px;
+      border: 3px solid #ccc;
+      border-top-color: #667eea;
+      border-radius: 50%;
+      animation: spin .7s linear infinite;
+      vertical-align: middle;
+      margin-right: 6px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #result {
+      display: none;
+      margin-top: 32px;
+      padding-top: 32px;
+      border-top: 1px solid #eee;
+      text-align: center;
+    }
+    #result.shown { display: block; }
+    #result h2 { font-size: 1.2rem; color: #16a34a; margin-bottom: 16px; }
+    #qrImage { max-width: 100%; height: auto; border-radius: 8px; border: 1px solid #e5e7eb; }
+    #resultInfo {
+      background: #f0fdf4;
+      border: 1px solid #dcfce7;
+      border-radius: 8px;
+      padding: 16px;
+      margin-top: 12px;
+      font-size: 0.9rem;
+      color: #166534;
+      text-align: left;
+    }
+    .info-row { margin: 6px 0; word-break: break-all; }
+    .btn-secondary {
+      background: #f3f4f6;
+      color: #374151;
+      margin-top: 12px;
+    }
+    .btn-secondary:hover { background: #e5e7eb; }
+    .link-row { margin-top: 12px; font-size: 0.9rem; }
+    .link-row a { color: #2563eb; text-decoration: none; }
+    .link-row a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Company Setup</h1>
+    <p class="subtitle">Create a new company, generate a QR code, and optionally sync the record to Microsoft Lists with the QR attached.</p>
+    <p class="link-row"><strong>Microsoft Account Status:</strong> Connected · <a href="#" target="_blank" rel="noreferrer">Manage connection</a></p>
+
+    <form id="setupForm">
+      <div class="form-group">
+        <label for="companyName">Company Name *</label>
+        <input type="text" id="companyName" name="companyName" required />
+      </div>
+
+      <div class="form-group">
+        <label for="address">Address *</label>
+        <input type="text" id="address" name="address" required />
+      </div>
+
+      <div class="form-group">
+        <label for="contactName">Contact Person Name *</label>
+        <input type="text" id="contactName" name="contactName" required />
+      </div>
+
+      <div class="form-group">
+        <label for="contactEmail">Contact Email *</label>
+        <input type="email" id="contactEmail" name="contactEmail" required />
+      </div>
+
+      <button type="submit" class="btn" id="submitBtn">Create Company &amp; Generate QR</button>
+    </form>
+
+    <div id="status"></div>
+
+    <div id="result">
+      <h2>✓ Company Created Successfully</h2>
+      <img id="qrImage" src="" alt="QR Code" />
+      <div id="resultInfo"></div>
+      <button class="btn btn-secondary" onclick="resetForm()">Create Another Company</button>
+    </div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+
+    const MOCK_TOKEN = 'tok_mock_6f4b7a82d56f4df196f0e2f9f482a741';
+    const MOCK_EXPIRES_AT = '2027-09-06T00:00:00.000Z';
+    const MOCK_INTAKE_URL = 'https://demo.intake.local/intake/tok_mock_6f4b7a82d56f4df196f0e2f9f482a741';
+    const MOCK_ATTACHMENT_URL = 'https://contoso.sharepoint.com/sites/FieldOps/Shared%20Documents/QR/tok_mock_6f4b7a82d56f4df196f0e2f9f482a741.png';
+
+    const MOCK_QR_DATA_URL = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">' +
+      '<rect width="256" height="256" fill="white"/>' +
+      '<g fill="black">' +
+      '<rect x="16" y="16" width="64" height="64"/><rect x="28" y="28" width="40" height="40" fill="white"/><rect x="36" y="36" width="24" height="24"/>' +
+      '<rect x="176" y="16" width="64" height="64"/><rect x="188" y="28" width="40" height="40" fill="white"/><rect x="196" y="36" width="24" height="24"/>' +
+      '<rect x="16" y="176" width="64" height="64"/><rect x="28" y="188" width="40" height="40" fill="white"/><rect x="36" y="196" width="24" height="24"/>' +
+      '<rect x="104" y="24" width="16" height="16"/><rect x="128" y="24" width="16" height="16"/><rect x="152" y="24" width="16" height="16"/>' +
+      '<rect x="96" y="56" width="16" height="16"/><rect x="120" y="56" width="16" height="16"/><rect x="152" y="56" width="16" height="16"/>' +
+      '<rect x="104" y="96" width="16" height="16"/><rect x="128" y="96" width="16" height="16"/><rect x="152" y="96" width="16" height="16"/>' +
+      '<rect x="96" y="128" width="16" height="16"/><rect x="120" y="128" width="16" height="16"/><rect x="144" y="128" width="16" height="16"/><rect x="168" y="128" width="16" height="16"/>' +
+      '<rect x="96" y="160" width="16" height="16"/><rect x="128" y="160" width="16" height="16"/><rect x="160" y="160" width="16" height="16"/>' +
+      '<rect x="96" y="192" width="16" height="16"/><rect x="120" y="192" width="16" height="16"/><rect x="144" y="192" width="16" height="16"/><rect x="168" y="192" width="16" height="16"/>' +
+      '<rect x="200" y="104" width="16" height="16"/><rect x="224" y="104" width="16" height="16"/>' +
+      '<rect x="200" y="128" width="16" height="16"/><rect x="224" y="128" width="16" height="16"/>' +
+      '<rect x="200" y="152" width="16" height="16"/><rect x="224" y="152" width="16" height="16"/>' +
+      '<rect x="200" y="176" width="16" height="16"/><rect x="224" y="176" width="16" height="16"/>' +
+      '</g></svg>'
+    );
+
+    $('setupForm').addEventListener('submit', async e => {
+      e.preventDefault();
+
+      const formData = {
+        name: $('companyName').value.trim(),
+        address: $('address').value.trim(),
+        contactName: $('contactName').value.trim(),
+        contactEmail: $('contactEmail').value.trim(),
+      };
+
+      if (!formData.name || !formData.address || !formData.contactName || !formData.contactEmail) {
+        setStatus('error', 'All fields are required.');
+        return;
+      }
+
+      setStatus('', '<span class="spinner"></span>Creating company…');
+      $('submitBtn').disabled = true;
+
+      try {
+        const company = await mockCreateCompany(formData);
+
+        setStatus('', '<span class="spinner"></span>Generating QR code…');
+        const token = await mockGenerateToken(company);
+
+        showResult(company, token);
+        setStatus('success', 'QR code generated! Print or save the image below.');
+      } catch (err) {
+        setStatus('error', err.message);
+        $('submitBtn').disabled = false;
+      }
+    });
+
+    function mockCreateCompany(formData) {
+      return new Promise(resolve => {
+        setTimeout(() => {
+          resolve({
+            id: 'cmp_mock_001',
+            name: formData.name,
+            address: formData.address,
+            contactName: formData.contactName,
+            contactEmail: formData.contactEmail,
+            createdAt: '2026-09-06T12:00:00.000Z',
+          });
+        }, 700);
+      });
+    }
+
+    function mockGenerateToken() {
+      return new Promise(resolve => {
+        setTimeout(() => {
+          resolve({
+            token: MOCK_TOKEN,
+            expiresAt: MOCK_EXPIRES_AT,
+            intakeUrl: MOCK_INTAKE_URL,
+            qrDataUrl: MOCK_QR_DATA_URL,
+            qrImagePath: 'uploads/qr/mock-cmp_mock_001.png',
+            microsoftGraph: {
+              connected: true,
+              rowAdded: true,
+              skipped: false,
+              documentLink: MOCK_ATTACHMENT_URL,
+              warning: '',
+            },
+          });
+        }, 900);
+      });
+    }
+
+    function showResult(company, token) {
+      $('qrImage').src = token.qrDataUrl;
+      const graph = token.microsoftGraph || {};
+      const listAttachment = graph.documentLink
+        ? '<a href="' + graph.documentLink + '" target="_blank" rel="noreferrer">Open QR attachment</a>'
+        : 'Not connected';
+      const listSync = graph.rowAdded ? 'Completed' : (graph.skipped ? 'Skipped' : 'Pending');
+      const syncNote = graph.warning ? '<div class="info-row"><strong>Sync note:</strong> ' + graph.warning + '</div>' : '';
+      const resultHtml =
+        '<div class="info-row"><strong>Company:</strong> ' + company.name + '</div>' +
+        '<div class="info-row"><strong>Contact:</strong> ' + company.contactName + ' (' + company.contactEmail + ')</div>' +
+        '<div class="info-row"><strong>Token:</strong> ' + token.token.substring(0, 16) + '…</div>' +
+        '<div class="info-row"><strong>Expires:</strong> ' + new Date(token.expiresAt).toLocaleDateString() + '</div>' +
+        '<div class="info-row"><strong>Intake URL:</strong> ' + token.intakeUrl + '</div>' +
+        '<div class="info-row"><strong>List QR attachment:</strong> ' + listAttachment + '</div>' +
+        '<div class="info-row"><strong>List sync:</strong> ' + listSync + '</div>' +
+        syncNote;
+      $('resultInfo').innerHTML = resultHtml;
+      $('result').classList.add('shown');
+      $('setupForm').style.display = 'none';
+    }
+
+    function resetForm() {
+      $('setupForm').reset();
+      $('setupForm').style.display = '';
+      $('result').classList.remove('shown');
+      setStatus('', '');
+      $('submitBtn').disabled = false;
+    }
+
+    function setStatus(cls, html) {
+      const el = $('status');
+      el.className = cls;
+      el.innerHTML = html;
+    }
+  </script>
+</body>
+</html>
